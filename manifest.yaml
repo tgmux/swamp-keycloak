@@ -1,0 +1,54 @@
+manifestVersion: 1
+name: "@dodgy-cloud/keycloak"
+version: "2026.12.18.1"
+license: "MIT"
+repository: "https://github.com/tgmux/swamp-keycloak"
+description: |
+  Manage Keycloak through its Admin REST API: users, groups and roles of a
+  realm, and realms themselves (settings, events, export, health).
+
+  - @dodgy-cloud/keycloak/identity: list, create, update, enable, disable and
+    delete users; set passwords, send required-action emails, end sessions;
+    create, rename and delete groups (nested, by path) and manage membership;
+    create and delete realm and client roles (including composites); grant
+    and revoke role mappings on users and groups.
+  - @dodgy-cloud/keycloak/realm: list, read and create realms; patch realm
+    settings with each key checked against the live realm and before/after
+    recorded; configure login and admin event capture; read events; export a
+    realm to JSON; check discovery, token, admin API and readiness.
+
+  Signs in with a service-account client (client credentials) or, for
+  bootstrapping, an admin user (password grant); secrets come from a vault and
+  are redacted from every record. Changes are idempotent. User updates send
+  the whole user back (Keycloak clears fields left out), attributes the user
+  profile would silently drop are refused up front, and methods that could
+  lock the definition's own account out refuse unless allowSelf is set.
+  Deletes need a confirm argument naming what is deleted.
+
+  ## Usage
+
+  ```bash
+  swamp extension pull @dodgy-cloud/keycloak
+  swamp behavior create @dodgy-cloud/keycloak/identity sso-acme
+  # globalArguments:
+  #   url: https://sso.example.com
+  #   realm: acme
+  #   clientId: swamp
+  #   clientSecret: ${{ vault.get(default, KEYCLOAK_CLIENT_SECRET) }}
+  swamp behavior run sso-acme list_users --json
+  ```
+behaviors:
+  - keycloak/identity.ts
+  - keycloak/realm.ts
+additionalFiles:
+  - README.md
+  - LICENSE
+platforms: []
+labels:
+  - keycloak
+  - identity
+  - iam
+  - sso
+  - oidc
+  - users
+  - administration

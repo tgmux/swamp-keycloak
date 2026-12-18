@@ -1,0 +1,211 @@
+# @dodgy-cloud/keycloak
+
+Manage [Keycloak](https://www.keycloak.org/) from swamp through its Admin REST
+API. The extension has two behavior types that share one client and one set of
+connection settings:
+
+| Type                             | Use it for                                                                                                                                  |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@dodgy-cloud/keycloak/identity` | One realm's users, groups and roles: create, update, enable/disable, passwords, required-action emails, sessions, membership, role mappings |
+| `@dodgy-cloud/keycloak/realm`    | Realms themselves: list, read, create, patch settings, event capture, reading events, export, health                                        |
+
+Every method records what it read or changed, so workflows can branch on the
+result with CEL. Changes are idempotent: creating something that exists,
+adding a member twice or granting a role already held is a no-op that still
+records the current state. A rerun of `create_user` or `create_role` finishes
+what an interrupted run started, adding the groups or composite roles it did
+not get to. Deletes need a `confirm` argument that repeats the
+name of what is deleted.
+
+Tested against Keycloak 26.4. It should work with any version from 19 on (the
+Quarkus distribution without `/auth`); for 16 and older, add `/auth` to `url`.
+
+## Installation
+
+```sh
+swamp extension pull @dodgy-cloud/keycloak
+```
+
+## Credentials
+
+Two ways to sign in; secrets always come from a vault.
+
+**Client credentials (recommended for automation).** Create a confidential
+client with _Service accounts_ on and the standard flow off, and give its
+service account the `realm-management` client roles it needs (`manage-users`,
+`view-users`, `manage-realm`, `view-events`, ... or `realm-admin`). For several
+realms, create it in `master` and give it the `admin` role, or the
+`<realm>-realm` client roles of each realm.
+
+```sh
+swamp vault put default KEYCLOAK_CLIENT_SECRET   # paste the client secret
+swamp behavior create @dodgy-cloud/keycloak/identity sso-acme \
+  --global-arg url=https://sso.example.com \
+  --global-arg realm=acme \
+  --global-arg clientId=swamp \
+  --global-arg 'clientSecret=${{ vault.get(default, KEYCLOAK_CLIENT_SECRET) }}'
+```
+
+**Admin user and password (bootstrapping).** Before a service account exists,
+sign in as an admin through `admin-cli` with the password grant. Setting
+`username` switches to this grant.
+
+```sh
+swamp vault put default KEYCLOAK_ADMIN_PASSWORD
+swamp behavior create @dodgy-cloud/keycloak/realm sso-admin \
+  --global-arg url=https://sso.example.com \
+  --global-arg realm=master \
+  --global-arg username=admin \
+  --global-arg 'password=${{ vault.get(default, KEYCLOAK_ADMIN_PASSWORD) }}'
+```
+
+| Global argument | Default     | Meaning                                                                             |
+| --------------- | ----------- | ----------------------------------------------------------------------------------- |
+| `url`           |             | Server address. Use https.                                                          |
+| `realm`         |             | Realm the methods act on                                                            |
+| `authRealm`     | `master`    | Realm the credentials belong to (set it to `realm` for a realm-local account)       |
+| `clientId`      | `admin-cli` | Client the token is requested from                                                  |
+| `clientSecret`  |             | Client secret; with no `username`, the client credentials grant is used             |
+| `username`      |             | Admin user, for the password grant                                                  |
+| `password`      |             | That user's password                                                                |
+| `timeoutMs`     | `30000`     | Per-request timeout                                                                 |
+| `maxRetries`    | `3`         | Retries for 429s, and for reads that hit a gateway error or dropped connection      |
+
+Both types have a `credentials-valid` check that gets a token and reads the
+realm.
+
+## Identity: users, groups and roles
+
+```sh
+# Users
+swamp behavior run sso-acme create_user --input user=alice --input email=alice@example.com \
+  --input 'initialPassword=${{ vault.get(default, ALICE_INITIAL_PW) }}' --input 'groups=["/engineering"]'
+swamp behavior run sso-acme update_user --input user=alice --input lastName=Smith
+swamp behavior run sso-acme send_actions_email --input user=alice --input 'actions=["UPDATE_PASSWORD"]'
+swamp behavior run sso-acme disable_user --input user=alice      # also ends their sessions
+swamp behavior run sso-acme delete_user --input user=alice --input confirm=alice
+
+# Groups (paths name nested groups)
+swamp behavior run sso-acme create_group --input path=/engineering/platform --input createParents=true
+swamp behavior run sso-acme add_user_to_group --input user=alice --input group=/engineering/platform
+swamp behavior run sso-acme list_group_members --input group=/engineering/platform
+
+# Roles
+swamp behavior run sso-acme create_role --input name=app-admin \
+  --input 'composites={"clientRoles": {"my-app": ["editor"]}}'
+swamp behavior run sso-acme grant_roles --input group=/engineering/platform \
+  --input 'realmRoles=["app-admin"]' --input 'clientRoles={"realm-management": ["view-users"]}'
+```
+
+| Method                                                            | What it does                                                                     |
+| ----------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `list_users`                                                      | Users, optionally matching `search`, or only `enabled: true/false`               |
+| `get_user`                                                        | A user with direct groups, role mappings and session count                       |
+| `create_user`                                                     | Create with optional initial password, attributes, required actions and groups   |
+| `update_user`                                                     | Username (`newUsername`), email, names, email-verified, attributes, required actions |
+| `enable_user` / `disable_user`                                    | Turn sign-in on or off; disabling also ends sessions                             |
+| `set_password`                                                    | Set a password (`newPassword`), temporary by default                             |
+| `send_actions_email`                                              | Email a link for required actions (needs SMTP set up in the realm)               |
+| `logout_user`                                                     | End all of a user's sessions                                                     |
+| `delete_user`                                                     | Delete permanently (prefer `disable_user`)                                       |
+| `list_groups`                                                     | Groups at every level with their paths; `search` and `under` filters             |
+| `get_group` / `create_group` / `update_group` / `delete_group`    | Group CRUD; deleting removes subgroups too                                       |
+| `list_group_members`, `add_user_to_group`, `remove_user_from_group` | Direct membership                                                              |
+| `list_roles` / `get_role` / `create_role` / `delete_role`         | Realm roles, or a client's roles with `client: <clientId>`                       |
+| `grant_roles` / `revoke_roles`                                    | Direct role mappings of a user or a group                                        |
+
+Users are named by id, username or (when unique) email. Groups are named by
+path (`/parent/child`; a bare name is a top-level group) or id. Client roles
+are grouped by clientId: `{"my-app": ["editor"]}`.
+
+**Things this does for you that Keycloak does not:**
+
+- Keycloak replaces the whole user on update, clearing any field left out.
+  `update_user`, `enable_user` and `disable_user` read the user first and
+  send everything back, so only what you name changes.
+- Since Keycloak 24, attributes the realm's user profile does not declare are
+  silently dropped. `create_user` and `update_user` check the profile first and
+  fail with an explanation instead.
+- Methods refuse changes that would lock out the account the definition signs
+  in as, when it lives in the realm being managed: disabling, deleting,
+  logging out or re-passwording it; changing its username, email or required
+  actions; removing it from a group; deleting or revoking roles from a group it
+  gets roles through; deleting a role it holds. On the realm side,
+  `patch_realm` refuses to disable that realm, or to require https on it while
+  `url` is http. Pass `allowSelf: true` to do it anyway. The account is found
+  by the token's `sub`, or by the configured username or email, since
+  admin-cli tokens carry neither.
+- `list_users` `search` matches anywhere in the name (Keycloak on its own
+  matches only a prefix). `list_groups` `search` walks the group tree itself,
+  because Keycloak's group search loses matches across pages.
+
+## Realm: settings, events, export, health
+
+Methods act on the definition's realm; pass `realmName` to act on another.
+
+```sh
+swamp behavior run sso-admin create_realm --input realmName=acme --input displayName="Acme"
+swamp behavior run sso-admin patch_realm --input realmName=acme --input dryRun=true \
+  --input 'patch={"bruteForceProtected": true, "passwordPolicy": "length(12) and notUsername", "smtpServer": {"host": "smtp.example.com", "from": "sso@example.com"}}'
+swamp behavior run sso-admin set_events_config --input realmName=acme \
+  --input eventsEnabled=true --input adminEventsEnabled=true
+swamp behavior run sso-admin list_events --input realmName=acme --input 'types=["LOGIN_ERROR"]'
+swamp behavior run sso-admin health_check --input managementUrl=http://keycloak:9000 --input failIfUnhealthy=true
+```
+
+| Method              | What it does                                                                                                      |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `list_realms`       | Realms the credentials can see                                                                                    |
+| `get_realm`         | Main settings (login, brute force, password and OTP policy, token lifespans, SMTP, events) plus the full representation, secrets redacted |
+| `create_realm`      | Create a realm (an existing one is recorded unchanged)                                                            |
+| `patch_realm`       | Change settings, recording before and after; `dryRun` to preview                                                  |
+| `set_events_config` | Turn login and admin event storage on or off; event types, expiry, listeners                                      |
+| `list_events`       | Stored login events (`kind: user`) or admin events (`kind: admin`), newest first                                  |
+| `export_realm`      | Partial export to a JSON file (Keycloak masks secrets in it)                                                      |
+| `health_check`      | OpenID discovery, token, admin API, server version, and `/health/ready` when `managementUrl` is given              |
+
+`patch_realm` checks every key against the live realm: unknown keys (typos)
+and wrong types fail before anything is sent, and collections with their own
+endpoints (users, clients, roles, groups, flows, ...) are refused. Nested
+objects such as `smtpServer` are merged, so setting `smtpServer.host` keeps the
+stored SMTP password. Pass `allowUnknownKeys: true` for settings the realm does
+not report yet (unset ones). It cannot clear a setting (`null`, or an empty
+object): Keycloak ignores those in a realm update, so they are refused rather
+than recorded as changes. After the change it re-reads the realm, warns about
+any value Keycloak did not keep, and lists them under `notKept`.
+
+## Using results in workflows
+
+```yaml
+steps:
+  - name: check
+    task: { type: behavior, behavior: sso-admin, methodName: health_check }
+  - name: page-oncall
+    dependsOn: [{ step: check, condition: { type: succeeded } }]
+    # A truthy guard skips the step: skip while Keycloak is healthy.
+    guard: ${{ data.latest("sso-admin", "health-master").attributes.healthy }}
+    task: { type: behavior, behavior: oncall, methodName: page }
+```
+
+Record names: `user-<username>`, `group-<path parts joined by .>`,
+`role-realm.<name>`, `role-client.<clientId>.<name>`, `realm-<realm>`,
+`change-<realm>`, `health-<realm>`, `events-user-<realm>`,
+`events-admin-<realm>`, and `users-list`, `groups-list`, `roles-list` for
+listings. Characters other than lower-case letters, digits and a few safe
+ones are %-escaped (upper case too, so names that differ only in case stay
+apart on macOS and Windows): group `/Engineering` is `group-%45ngineering`.
+
+## Development
+
+`dev/up.sh` starts a disposable Keycloak 26.4 in podman on
+http://127.0.0.1:18180 (admin / admin) with a `swamp` service-account client
+(secret `swamp-dev-secret`) and the management interface on
+http://127.0.0.1:19100. `dev/down.sh` removes it.
+
+```sh
+deno task check && deno task lint && deno task test
+```
+
+## License
+
+MIT
