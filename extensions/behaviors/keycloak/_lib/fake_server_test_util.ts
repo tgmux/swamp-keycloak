@@ -199,8 +199,38 @@ export class FakeKeycloak {
     };
   }
 
+  /** Identity providers by alias; their real secrets are kept apart, as Keycloak only shows a mask. */
+  idps = new Map<string, Obj>();
+  idpSecrets = new Map<string, string>();
+  idpMappers = new Map<string, Obj[]>();
+  /** Discovery documents Keycloak can fetch, by URL. */
+  discovery = new Map<string, Obj>();
+  flows = ["browser", "direct grant", "first broker login", "registration"];
+  /** User ids linked through each identity provider alias. */
+  idpLinks = new Map<string, string[]>();
+
+  /** Adds an identity provider directly. */
+  addIdp(alias: string, providerId = "oidc", extra: Obj = {}, secret?: string): Obj {
+    const p: Obj = {
+      alias,
+      internalId: fakeId(),
+      providerId,
+      enabled: true,
+      trustEmail: false,
+      storeToken: false,
+      linkOnly: false,
+      hideOnLogin: false,
+      config: {},
+      ...extra,
+    };
+    this.idps.set(alias, p);
+    if (secret) this.idpSecrets.set(alias, secret);
+    this.idpMappers.set(alias, []);
+    return p;
+  }
+
   /** Fail the next request whose line starts with prefix. */
-  failNext: { prefix: string; status: number } | null = null;
+  failNext: { prefix: string; status: number; message?: string } | null = null;
 
   /** The fetch handler. */
   handle = async (req: Request): Promise<Response> => {
@@ -219,9 +249,9 @@ export class FakeKeycloak {
     }
     if (m !== "GET") this.bodies.push({ line, body });
     if (this.failNext && line.startsWith(this.failNext.prefix)) {
-      const { status } = this.failNext;
+      const { status, message } = this.failNext;
       this.failNext = null;
-      return err(status, "injected failure");
+      return err(status, message ?? "injected failure");
     }
     const b = body as Obj;
     const q = url.searchParams;
@@ -291,6 +321,107 @@ export class FakeKeycloak {
       return this.profileStatus ? json({ error: "nope" }, this.profileStatus) : json(this.profile);
     }
 
+    // ---- identity providers
+    if (path === "/authentication/flows") return json(this.flows.map((alias) => ({ alias, topLevel: true })));
+    if (path === "/identity-provider/import-config" && m === "POST") {
+      const doc = this.discovery.get(String(b.fromUrl));
+      return doc
+        ? json(doc)
+        : json({ error: "unknown_error", error_description: "For more on this error consult the server log." }, 500);
+    }
+    if (seg[0] === "identity-provider" && seg[1] === "instances") {
+      const show = (p: Obj) => {
+        const out = structuredClone(p);
+        const config = out.config as Obj;
+        if (this.idpSecrets.has(String(p.alias))) config.clientSecret = "**********";
+        return out;
+      };
+      if (seg.length === 2 && m === "GET") {
+        const term = q.get("search");
+        const re = term
+          ? new RegExp(
+            `^${term.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}${
+              term.includes("*") ? "" : ".*"
+            }$`,
+          )
+          : null;
+        const brief = q.get("briefRepresentation") !== "false";
+        const list = [...this.idps.values()].filter((p) => !re || re.test(String(p.alias)))
+          .sort((x, y) => String(x.alias).localeCompare(String(y.alias)))
+          // Keycloak's brief representation drops config and always says hideOnLogin is false.
+          .map((p) => (brief ? { ...show(p), config: {}, hideOnLogin: false } : show(p)));
+        return page(list);
+      }
+      if (seg.length === 2 && m === "POST") {
+        if (this.idps.has(String(b.alias))) return err(409, `Identity Provider ${b.alias} already exists`);
+        if (!["oidc", "keycloak-oidc", "saml", "google", "github"].includes(String(b.providerId))) {
+          return err(400, `Invalid identity provider id [${b.providerId}]`);
+        }
+        const { config, ...rest } = b;
+        const cfg = { ...(config as Obj ?? {}) };
+        const secret = cfg.clientSecret;
+        delete cfg.clientSecret;
+        this.addIdp(
+          String(b.alias),
+          String(b.providerId),
+          { ...rest, config: cfg },
+          secret ? String(secret) : undefined,
+        );
+        return created(`${this.base}/admin/realms/demo/identity-provider/instances/${b.alias}`);
+      }
+      const p = this.idps.get(seg[2]);
+      if (!p) return json({ error: "HTTP 404 Not Found" }, 404);
+      const a = String(p.alias);
+      if (seg.length === 3) {
+        if (m === "GET") return json(show(p));
+        if (m === "DELETE") {
+          this.idps.delete(a);
+          this.idpLinks.delete(a);
+          return json(null, 204);
+        }
+        if (m === "PUT") {
+          if (!b.alias || !b.providerId) return err(400, "Invalid identity provider id [null]");
+          // The whole provider is replaced. A masked secret keeps the stored one; no secret removes it.
+          const cfg = { ...(b.config as Obj ?? {}) };
+          if (cfg.clientSecret === undefined) this.idpSecrets.delete(a);
+          else if (cfg.clientSecret !== "**********") this.idpSecrets.set(a, String(cfg.clientSecret));
+          delete cfg.clientSecret;
+          // Keycloak 26 moves the older config key to the top-level field, and drops null values.
+          if (cfg.hideOnLoginPage !== undefined) b.hideOnLogin = cfg.hideOnLoginPage === "true";
+          delete cfg.hideOnLoginPage;
+          for (const [k, v] of Object.entries(cfg)) if (v === null) delete cfg[k];
+          this.idps.set(a, { ...b, internalId: p.internalId, config: cfg });
+          return json(null, 204);
+        }
+      }
+      if (seg[3] === "mapper-types") {
+        const types = p.providerId === "saml"
+          ? ["saml-user-attribute-idp-mapper", "hardcoded-attribute-idp-mapper"]
+          : ["oidc-user-attribute-idp-mapper", "oidc-role-idp-mapper", "hardcoded-attribute-idp-mapper"];
+        return json(Object.fromEntries(types.map((t) => [t, { id: t }])));
+      }
+      if (seg[3] === "mappers") {
+        const list = this.idpMappers.get(a)!;
+        if (seg.length === 4 && m === "GET") return json(structuredClone(list));
+        if (seg.length === 4 && m === "POST") {
+          if (!b.identityProviderAlias) return err(409, "conflict");
+          if (list.some((x) => x.name === b.name)) {
+            return err(400, `Failed to add mapper '${b.name}' to identity provider [${p.providerId}].`);
+          }
+          list.push({ ...b, id: fakeId() }); // Keycloak accepts any mapper type here.
+          return created(`${this.base}/x`);
+        }
+        const mapper = list.find((x) => x.id === seg[4]);
+        if (!mapper) return json({ error: "not found" }, 404);
+        if (m === "PUT") {
+          if (!b.id) return json({ error: "unknown_error" }, 500);
+          mapper.config = b.config; // The whole config is replaced.
+        }
+        if (m === "DELETE") this.idpMappers.set(a, list.filter((x) => x !== mapper));
+        return json(null, 204);
+      }
+    }
+
     // ---- users
     if (seg[0] === "users") {
       if (seg.length === 1 && m === "GET") {
@@ -312,6 +443,10 @@ export class FakeKeycloak {
           list = list.filter((u) => re.test(String(u.username)));
         }
         if (q.get("enabled")) list = list.filter((u) => String(u.enabled) === q.get("enabled"));
+        if (q.get("idpAlias")) {
+          const ids = this.idpLinks.get(q.get("idpAlias")!) ?? [];
+          list = list.filter((u) => ids.includes(String(u.id)));
+        }
         return page(list);
       }
       if (seg.length === 1 && m === "POST") {

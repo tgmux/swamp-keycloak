@@ -1,12 +1,12 @@
 manifestVersion: 1
 name: "@dodgy-cloud/keycloak"
-version: "2026.12.18.2"
+version: "2026.12.18.3"
 license: "MIT"
 repository: "https://github.com/tgmux/swamp-keycloak"
 description: |
   Manage Keycloak through its Admin REST API: users, groups and roles of a
-  realm, its applications (clients), and realms themselves (settings,
-  events, export, health).
+  realm, its applications (clients), its identity providers, and realms
+  themselves (settings, events, export, health).
 
   - @dodgy-cloud/keycloak/identity: list, create, update, enable, disable and
     delete users; set passwords, send required-action emails, end sessions;
@@ -23,6 +23,12 @@ description: |
     make client scopes default or optional; add, update and remove protocol
     mappers. New clients default to confidential with only the
     authorization code flow.
+  - @dodgy-cloud/keycloak/identity-providers: list, read, add, update and
+    delete OpenID Connect, SAML and social identity providers (endpoints
+    read from a discovery URL, client secret from the vault, sync mode,
+    login flows); list the users linked through a provider; add, update and
+    remove provider mappers. Records carry the redirect URI to register at
+    the provider.
 
   Signs in with a service-account client (client credentials) or, for
   bootstrapping, an admin user (password grant); secrets come from a vault and
@@ -48,6 +54,7 @@ behaviors:
   - keycloak/identity.ts
   - keycloak/realm.ts
   - keycloak/clients.ts
+  - keycloak/identity_providers.ts
 additionalFiles:
   - README.md
   - LICENSE

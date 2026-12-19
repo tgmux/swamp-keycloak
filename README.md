@@ -1,7 +1,7 @@
 # @dodgy-cloud/keycloak
 
 Manage [Keycloak](https://www.keycloak.org/) from swamp through its Admin REST
-API. The extension has three behavior types that share one client and one set of
+API. The extension has four behavior types that share one client and one set of
 connection settings:
 
 | Type                             | Use it for                                                                                                                                  |
@@ -9,6 +9,7 @@ connection settings:
 | `@dodgy-cloud/keycloak/identity` | One realm's users, groups and roles: create, update, enable/disable, passwords, required-action emails, sessions, membership, role mappings |
 | `@dodgy-cloud/keycloak/realm`    | Realms themselves: list, read, create, patch settings, event capture, reading events, export, health                                        |
 | `@dodgy-cloud/keycloak/clients`  | One realm's applications: OIDC and SAML clients, their flows and URIs, secrets, client scopes, protocol mappers                            |
+| `@dodgy-cloud/keycloak/identity-providers` | One realm's external logins: OIDC, SAML and social providers, their secrets and login flows, linked users, provider mappers   |
 
 Every method records what it read or changed, so workflows can branch on the
 result with CEL. Changes are idempotent: creating something that exists,
@@ -72,7 +73,7 @@ swamp behavior create @dodgy-cloud/keycloak/realm sso-admin \
 | `timeoutMs`     | `30000`     | Per-request timeout                                                                 |
 | `maxRetries`    | `3`         | Retries for 429s, and for reads that hit a gateway error or dropped connection      |
 
-All three types have a `credentials-valid` check that gets a token and reads the
+All four types have a `credentials-valid` check that gets a token and reads the
 realm.
 
 ## Identity: users, groups and roles
@@ -191,6 +192,53 @@ Clients are named by clientId or internal id. Notes:
 - Service-account roles are granted with the identity type:
   `grant_roles --input user=service-account-<clientId> ...`.
 
+## Identity providers: external logins and their mappers
+
+```sh
+swamp behavior create @dodgy-cloud/keycloak/identity-providers sso-acme-idps \
+  --global-arg url=https://sso.example.com --global-arg realm=acme \
+  --global-arg clientId=swamp --global-arg 'clientSecret=${{ vault.get(default, KEYCLOAK_CLIENT_SECRET) }}'
+
+swamp behavior run sso-acme-idps create_idp --input alias=corp --input providerId=oidc \
+  --input 'displayName=Corp SSO' \
+  --input discoveryUrl=https://login.corp.example.com/.well-known/openid-configuration \
+  --input providerClientId=keycloak-acme \
+  --input 'providerClientSecret=${{ vault.get(default, CORP_IDP_SECRET) }}' \
+  --input syncMode=FORCE --input trustEmail=true
+swamp behavior run sso-acme-idps set_idp_mapper --input alias=corp --input name=department \
+  --input mapperType=oidc-user-attribute-idp-mapper \
+  --input 'config={"claim": "department", "user.attribute": "department", "syncMode": "INHERIT"}'
+swamp behavior run sso-acme-idps create_idp --input alias=github --input providerId=github \
+  --input providerClientId=Iv1.abc --input 'providerClientSecret=${{ vault.get(default, GITHUB_OAUTH_SECRET) }}'
+```
+
+| Method                                   | What it does                                                                                       |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `list_idps`                              | Providers, optionally whose alias contains `search`                                                |
+| `get_idp`                                | Settings, mappers, and the redirect URI to register at the provider; never the secret              |
+| `create_idp`                             | `oidc`, `keycloak-oidc`, `saml` or a social provider (`google`, `github`, …); existing alias kept  |
+| `update_idp`                             | Only the settings named change, including a new client secret; `removeConfig` drops settings       |
+| `delete_idp`                             | Delete, with `confirm`; linked users stay but lose the link, and the count is recorded             |
+| `list_linked_users`                      | Users who signed in through, or were linked to, a provider                                         |
+| `set_idp_mapper` / `remove_idp_mapper`   | Map the provider's claims or SAML attributes to user attributes, roles and groups                  |
+
+Notes:
+
+- Pass `providerClientSecret` from a vault, as above. Keycloak never shows it
+  again; records say only `hasClientSecret`.
+- Keycloak replaces the whole provider on update. `update_idp` reads the
+  provider first and sends it all back with only the named settings changed,
+  so the stored secret and other settings survive.
+- `discoveryUrl` reads endpoints from an OpenID Connect discovery document or
+  SAML metadata. Keycloak fetches it, so it must be reachable from the
+  Keycloak server. Settings you pass in `config` win over discovered ones.
+- Register the record's `redirectUri` (and for SAML, `samlDescriptorUrl`) at
+  the provider.
+- Mapper types are checked against the ones the provider accepts; Keycloak
+  itself stores any name and only fails at login.
+- Login flows (`firstBrokerLoginFlow`, `postBrokerLoginFlow`) are checked to
+  exist; Keycloak answers an unknown one with a bare server error.
+
 ## Realm: settings, events, export, health
 
 Methods act on the definition's realm; pass `realmName` to act on another.
@@ -239,7 +287,7 @@ steps:
     task: { type: behavior, behavior: oncall, methodName: page }
 ```
 
-Record names: `user-<username>`, `client-<clientId>`, `secret-<clientId>`, `group-<path parts joined by .>`,
+Record names: `user-<username>`, `client-<clientId>`, `secret-<clientId>`, `idp-<alias>`, `linked-idp-<alias>`, `group-<path parts joined by .>`,
 `role-realm.<name>`, `role-client.<clientId>.<name>`, `realm-<realm>`,
 `change-<realm>`, `health-<realm>`, `events-user-<realm>`,
 `events-admin-<realm>`, and `users-list`, `groups-list`, `roles-list` for
