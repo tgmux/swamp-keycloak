@@ -1,13 +1,14 @@
 # @dodgy-cloud/keycloak
 
 Manage [Keycloak](https://www.keycloak.org/) from swamp through its Admin REST
-API. The extension has two behavior types that share one client and one set of
+API. The extension has three behavior types that share one client and one set of
 connection settings:
 
 | Type                             | Use it for                                                                                                                                  |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@dodgy-cloud/keycloak/identity` | One realm's users, groups and roles: create, update, enable/disable, passwords, required-action emails, sessions, membership, role mappings |
 | `@dodgy-cloud/keycloak/realm`    | Realms themselves: list, read, create, patch settings, event capture, reading events, export, health                                        |
+| `@dodgy-cloud/keycloak/clients`  | One realm's applications: OIDC and SAML clients, their flows and URIs, secrets, client scopes, protocol mappers                            |
 
 Every method records what it read or changed, so workflows can branch on the
 result with CEL. Changes are idempotent: creating something that exists,
@@ -71,7 +72,7 @@ swamp behavior create @dodgy-cloud/keycloak/realm sso-admin \
 | `timeoutMs`     | `30000`     | Per-request timeout                                                                 |
 | `maxRetries`    | `3`         | Retries for 429s, and for reads that hit a gateway error or dropped connection      |
 
-Both types have a `credentials-valid` check that gets a token and reads the
+All three types have a `credentials-valid` check that gets a token and reads the
 realm.
 
 ## Identity: users, groups and roles
@@ -139,6 +140,57 @@ are grouped by clientId: `{"my-app": ["editor"]}`.
   matches only a prefix). `list_groups` `search` walks the group tree itself,
   because Keycloak's group search loses matches across pages.
 
+## Clients: applications, secrets, scopes and mappers
+
+```sh
+swamp behavior create @dodgy-cloud/keycloak/clients sso-acme-apps \
+  --global-arg url=https://sso.example.com --global-arg realm=acme \
+  --global-arg clientId=swamp --global-arg 'clientSecret=${{ vault.get(default, KEYCLOAK_CLIENT_SECRET) }}'
+
+swamp behavior run sso-acme-apps create_client --input client=portal \
+  --input 'redirectUris=["https://portal.example.com/*"]' --input 'webOrigins=["+"]' --input pkceMethod=S256
+swamp behavior run sso-acme-apps update_client --input client=portal --input 'addRedirectUris=["https://portal2.example.com/*"]'
+swamp behavior run sso-acme-apps set_client_scope --input client=portal --input scope=offline_access --input type=optional
+swamp behavior run sso-acme-apps set_protocol_mapper --input client=portal --input name=department \
+  --input mapperType=oidc-usermodel-attribute-mapper \
+  --input 'config={"user.attribute": "department", "claim.name": "department", "access.token.claim": "true"}'
+swamp behavior run sso-acme-apps rotate_secret --input client=portal
+```
+
+| Method                                   | What it does                                                                                       |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `list_clients`                           | Clients, optionally whose clientId contains `search`; Keycloak's own are flagged `builtIn`         |
+| `get_client`                             | Flows, URIs, PKCE, scopes, mappers and the service account's roles; never the secret              |
+| `create_client`                          | OpenID Connect or SAML client (an existing clientId is recorded unchanged)                         |
+| `update_client`                          | Only the settings named change; `addRedirectUris` / `removeRedirectUris` edit the list in place    |
+| `delete_client`                          | Delete permanently, with `confirm`; Keycloak's own clients are refused                             |
+| `get_secret` / `rotate_secret`           | Read, or replace, a confidential client's secret, storing it in the vault                          |
+| `set_client_scope`                       | Make a scope `default` or `optional` for a client, or `none` to remove it                          |
+| `set_protocol_mapper` / `remove_protocol_mapper` | Add a mapper, or change the named settings of an existing one                              |
+
+Clients are named by clientId or internal id. Notes:
+
+- `create_client` makes a **confidential** client with only the authorization
+  code flow unless told otherwise. Keycloak's API on its own makes a public
+  client with direct password grants on.
+- Keycloak returns the client secret with every client. Records never hold
+  it; `get_secret` and `rotate_secret` write it to a vault-backed field, so the
+  record keeps only a `vault.get(...)` reference that other definitions can
+  use.
+- `set_client_scope` handles moving a scope between default and optional,
+  which Keycloak otherwise ignores silently.
+- `set_protocol_mapper` merges the settings you give with the mapper's
+  current ones: Keycloak replaces the whole configuration on update, which
+  would drop the defaults it added on create.
+- The definition's own client (its `clientId` in its `authRealm`) cannot be
+  disabled, switched between public and confidential, deleted, have its secret
+  rotated, its scopes or mappers changed, or lose the grant it signs in with,
+  unless you pass `allowSelf: true`.
+- `delete_client` leaves the `secret-<clientId>` record and its vault entry in
+  place; run `get_secret` again after recreating a client of the same name.
+- Service-account roles are granted with the identity type:
+  `grant_roles --input user=service-account-<clientId> ...`.
+
 ## Realm: settings, events, export, health
 
 Methods act on the definition's realm; pass `realmName` to act on another.
@@ -187,7 +239,7 @@ steps:
     task: { type: behavior, behavior: oncall, methodName: page }
 ```
 
-Record names: `user-<username>`, `group-<path parts joined by .>`,
+Record names: `user-<username>`, `client-<clientId>`, `secret-<clientId>`, `group-<path parts joined by .>`,
 `role-realm.<name>`, `role-client.<clientId>.<name>`, `realm-<realm>`,
 `change-<realm>`, `health-<realm>`, `events-user-<realm>`,
 `events-admin-<realm>`, and `users-list`, `groups-list`, `roles-list` for

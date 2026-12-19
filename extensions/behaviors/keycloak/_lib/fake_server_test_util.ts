@@ -133,16 +133,42 @@ export class FakeKeycloak {
   }
 
   /** Adds a client with roles. */
-  addClient(clientId: string, roleNames: string[] = []): Obj {
+  addClient(clientId: string, roleNames: string[] = [], extra: Obj = {}): Obj {
     const id = fakeId();
     const roles = new Map<string, Obj>();
     for (const name of roleNames) {
       roles.set(name, { id: fakeId(), name, composite: false, clientRole: true, containerId: id });
     }
-    const c = { id, clientId, roles };
+    const c = {
+      id,
+      clientId,
+      protocol: "openid-connect",
+      enabled: true,
+      // Keycloak's REST defaults for a new client.
+      publicClient: true,
+      directAccessGrantsEnabled: true,
+      standardFlowEnabled: true,
+      serviceAccountsEnabled: false,
+      redirectUris: [],
+      webOrigins: [],
+      attributes: {},
+      defaultClientScopes: ["profile", "email"],
+      optionalClientScopes: ["address", "phone"],
+      secret: `secret-of-${clientId}-${id}`,
+      ...extra,
+      roles,
+    };
     this.clients.set(id, c);
     return c;
   }
+
+  /** Realm client scopes. */
+  clientScopes: Obj[] = ["profile", "email", "address", "phone", "offline_access"].map((name) => ({
+    id: fakeId(),
+    name,
+  }));
+  /** Mapper types the server knows. */
+  mapperTypes = new Set(["oidc-usermodel-attribute-mapper", "oidc-hardcoded-claim-mapper"]);
 
   /** Requests other than GET. */
   writes(): string[] {
@@ -173,6 +199,9 @@ export class FakeKeycloak {
     };
   }
 
+  /** Fail the next request whose line starts with prefix. */
+  failNext: { prefix: string; status: number } | null = null;
+
   /** The fetch handler. */
   handle = async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
@@ -189,6 +218,11 @@ export class FakeKeycloak {
       }
     }
     if (m !== "GET") this.bodies.push({ line, body });
+    if (this.failNext && line.startsWith(this.failNext.prefix)) {
+      const { status } = this.failNext;
+      this.failNext = null;
+      return err(status, "injected failure");
+    }
     const b = body as Obj;
     const q = url.searchParams;
     const page = (items: unknown[]) => {
@@ -409,16 +443,86 @@ export class FakeKeycloak {
       }
       return json(r);
     }
+    if (seg[0] === "client-scopes") return json(this.clientScopes);
     if (seg[0] === "clients") {
-      if (seg.length === 1) {
-        return json(
-          [...this.clients.values()].filter((c) => !q.get("clientId") || c.clientId === q.get("clientId"))
-            .map(({ roles: _r, ...c }) => c),
+      const view = ({ roles: _r, ...c }: Obj & { roles: unknown }) => structuredClone(c);
+      if (seg.length === 1 && m === "GET") {
+        const want = q.get("clientId");
+        const fuzzy = q.get("search") === "true";
+        return page(
+          [...this.clients.values()].filter((c) =>
+            !want || (fuzzy ? String(c.clientId).includes(want) : c.clientId === want)
+          ).map(view),
         );
+      }
+      if (seg.length === 1 && m === "POST") {
+        if ([...this.clients.values()].some((c) => c.clientId === b.clientId)) {
+          return err(409, `Client ${b.clientId} already exists`);
+        }
+        const { clientId, ...rest } = b;
+        const c = this.addClient(String(clientId), [], rest);
+        return created(`${this.base}/admin/realms/demo/clients/${c.id}`);
       }
       const c = this.clients.get(seg[1]);
       if (!c) return json({ error: "Could not find client" }, 404);
-      if (seg.length === 2) return json({ id: c.id, clientId: c.clientId });
+      if (seg.length === 2) {
+        if (m === "GET") return json(view(c));
+        if (m === "DELETE") {
+          this.clients.delete(seg[1]);
+          return json(null, 204);
+        }
+        if (m === "PUT") {
+          // Keycloak applies the fields sent; attributes are merged key by key, and empty ones removed.
+          const { attributes, ...rest } = b;
+          Object.assign(c, rest);
+          c.attributes = Object.fromEntries(
+            Object.entries({ ...(c.attributes as Obj), ...(attributes as Obj ?? {}) }).filter(([, v]) => v !== ""),
+          );
+          return json(null, 204);
+        }
+      }
+      if (seg[2] === "client-secret") {
+        if (m === "POST") c.secret = `rotated-${fakeId()}`;
+        return json({ type: "secret", value: c.secret });
+      }
+      if (seg[2] === "service-account-user") {
+        if (!c.serviceAccountsEnabled) return err(400, `Service account not enabled for the client '${c.clientId}'`);
+        const u = [...this.users.values()].find((x) => x.username === `service-account-${c.clientId}`) ??
+          this.addUser(`service-account-${c.clientId}`, { email: null });
+        return json(u);
+      }
+      if (seg[2] === "default-client-scopes" || seg[2] === "optional-client-scopes") {
+        const key = seg[2] === "default-client-scopes" ? "defaultClientScopes" : "optionalClientScopes";
+        const other = key === "defaultClientScopes" ? "optionalClientScopes" : "defaultClientScopes";
+        const scope = this.clientScopes.find((x) => x.id === seg[3]);
+        if (!scope) return json({ error: "Client scope not found" }, 404);
+        const list = c[key] as string[];
+        if (m === "PUT" && !list.includes(String(scope.name)) && !(c[other] as string[]).includes(String(scope.name))) {
+          list.push(String(scope.name)); // Keycloak ignores a scope the client already has the other way.
+        }
+        if (m === "DELETE") c[key] = list.filter((n) => n !== scope.name);
+        return json(null, 204);
+      }
+      if (seg[2] === "protocol-mappers") {
+        const mappers = (c.protocolMappers ??= []) as Obj[];
+        if (seg.length === 4 && m === "POST") {
+          if (mappers.some((x) => x.name === b.name)) return err(409, "Protocol mapper exists with same name");
+          if (!this.mapperTypes.has(String(b.protocolMapper))) {
+            return json({ error: "ProtocolMapper provider not found" }, 404);
+          }
+          // Keycloak adds default settings on create.
+          mappers.push({ ...b, id: fakeId(), config: { "introspection.token.claim": "true", ...(b.config as Obj) } });
+          return created(`${this.base}/x`);
+        }
+        const mapper = mappers.find((x) => x.id === seg[4]);
+        if (!mapper) return json({ error: "Model not found" }, 404);
+        if (m === "PUT") {
+          if (!b.id) return json({ error: "unknown_error" }, 500);
+          mapper.config = b.config; // The whole config is replaced.
+        }
+        if (m === "DELETE") c.protocolMappers = mappers.filter((x) => x !== mapper);
+        return json(null, 204);
+      }
       if (seg[2] === "roles") {
         if (seg.length === 3) return page([...c.roles.values()]);
         const r = c.roles.get(seg[3]);
