@@ -315,7 +315,7 @@ const UpdateLdapArgs = z.object({
   ...settings,
   removeConfig: z.array(z.string().min(1)).optional().describe("Provider settings to remove"),
   confirm: z.string().optional().describe(
-    "Repeat provider, exactly as given, to change the settings that decide which entry a user is (uuidAttribute, usernameAttribute, usersDn, userFilter, searchScope, userObjectClasses): imported users Keycloak no longer finds are deleted",
+    "Repeat provider, exactly as given, to change the settings that decide which entry a user is (uuidAttribute, usernameAttribute, usersDn, userFilter, searchScope, userObjectClasses): imported users can be renamed, or deleted and imported again",
   ),
   test,
   allowSelf,
@@ -360,6 +360,9 @@ const MapperArgs = z.object({ provider, mapper: z.string().min(1) });
 const SyncMapperArgs = z.object({
   provider,
   mapper: z.string().min(1).describe("Name of a group-ldap-mapper or role-ldap-mapper"),
+  confirm: z.string().optional().describe(
+    "Repeat mapper to confirm a sync that deletes: needed when the mapper drops groups missing from the directory (drop.non.existing.groups.during.sync)",
+  ),
   direction: z.enum(["fromLdap", "toLdap"]).default("fromLdap").describe(
     "fromLdap: import the directory's groups or roles into Keycloak; toLdap: write Keycloak's into the directory (needs mode LDAP_ONLY and a WRITABLE provider)",
   ),
@@ -692,6 +695,8 @@ function propertiesOf(t: ApiObject): Property[] {
 }
 
 const SYNCABLE_MAPPERS = new Set(["group-ldap-mapper", "role-ldap-mapper"]);
+/** A group mapper setting that makes a sync delete Keycloak groups missing from the directory. */
+const DROP_GROUPS = "drop.non.existing.groups.during.sync";
 
 // ---------------------------------------------------------------- behavior
 
@@ -876,16 +881,22 @@ export const behavior = {
         const identityChanged = IDENTITY_KEYS.filter(changed);
         if (identityChanged.length) {
           if (confirm !== ref) {
+            const effects = [
+              identityChanged.includes("uuidLDAPAttribute") &&
+              "a new uuidAttribute makes Keycloak delete every imported user (with roles, groups and credentials) and import it again as a new user",
+              identityChanged.includes("usernameLDAPAttribute") &&
+              "a new usernameAttribute renames every user to the new attribute's value, so they sign in with a new name",
+              identityChanged.some((k) => k !== "uuidLDAPAttribute" && k !== "usernameLDAPAttribute") &&
+              "imported users the new usersDn, userFilter, searchScope or userObjectClasses no longer match are deleted",
+            ].filter(Boolean).join("; ");
             throw new Error(
-              `Changing ${
-                identityChanged.join(", ")
-              } changes which directory entry each imported user is: Keycloak deletes the imported users it no longer finds (with their roles, groups and credentials) and imports them again as new users. Pass confirm: ${
+              `Changing ${identityChanged.join(", ")} of ${p.name}: ${effects}. Pass confirm: ${
                 JSON.stringify(ref)
               } to go ahead`,
             );
           }
           await refuseOwn(client, p, `change ${identityChanged.join(", ")} of`, allow);
-          ctx.logger.warning("Changing {keys} of {name}; imported users that no longer match are deleted on next use", {
+          ctx.logger.warning("Changing {keys} of {name}; imported users that no longer match are renamed or deleted", {
             keys: identityChanged.join(", "),
             name: p.name,
           });
@@ -991,7 +1002,7 @@ export const behavior = {
         }
         if (record.failed) {
           ctx.logger.warning(
-            "{failed} users failed to sync; a local Keycloak user with the same username (for example one unlinked earlier) blocks a directory user. The server log names them",
+            "{failed} users failed to sync; the Keycloak server log says why. Common causes: a local Keycloak user holds the same username (for example one unlinked earlier), or a mapper reads an attribute the entries lack",
             { failed: record.failed },
           );
         }
@@ -1008,17 +1019,39 @@ export const behavior = {
         const name = String(p.name);
         requireConfirm(args.confirm, args.provider, "user federation provider");
         await refuseOwn(client, p, "delete", args.allowSelf);
-        // Count even with import off now: users imported earlier are still linked, and are deleted.
-        const { users, truncated } = await importedUsers(client, String(p.id), 10_000);
-        const count = truncated ? `${users.length}+` : users.length;
-        if (args.keepUsers) {
-          ctx.logger.info("Unlinking {count} users imported from {name} into local users", { count, name });
-          await client.post(`/user-storage/${enc(String(p.id))}/unlink-users`);
-        } else if (users.length) {
-          ctx.logger.warning("Deleting {name} also deletes the {count} users imported from it", { count, name });
+        // Listing users makes Keycloak search an enabled provider's directory and import every match,
+        // which would count (and, with keepUsers, keep) users who never signed in. A disabled provider
+        // is not searched, so disable it first; its imported users are still listed and unlinked.
+        const path = `/components/${enc(String(p.id))}`;
+        const wasEnabled = flag(multi(p.config), "enabled", true);
+        if (wasEnabled) {
+          ctx.logger.info("Disabling {name} before the delete, so listing users does not import more", { name });
+          await client.put(path, { ...structuredClone(p), config: { ...multi(p.config), enabled: ["false"] } });
         }
-        ctx.logger.warning("Deleting user federation provider {name}", { name });
-        await client.delete(`/components/${enc(String(p.id))}`);
+        let users: ApiObject[];
+        let truncated: boolean;
+        try {
+          // Count even with import off now: users imported earlier are still linked, and are deleted.
+          ({ users, truncated } = await importedUsers(client, String(p.id), 10_000));
+          const count = truncated ? `${users.length}+` : users.length;
+          if (args.keepUsers) {
+            ctx.logger.info("Unlinking {count} users imported from {name} into local users", { count, name });
+            await client.post(`/user-storage/${enc(String(p.id))}/unlink-users`);
+          } else if (users.length) {
+            ctx.logger.warning("Deleting {name} also deletes the {count} users imported from it", { count, name });
+          }
+          ctx.logger.warning("Deleting user federation provider {name}", { name });
+          await client.delete(path);
+        } catch (err) {
+          if (wasEnabled) {
+            try {
+              await client.put(path, { ...structuredClone(p), config: { ...multi(p.config), enabled: ["true"] } });
+            } catch {
+              ctx.logger.warning("{name} was left disabled; enable it with update_ldap", { name });
+            }
+          }
+          throw err;
+        }
         const handle = await ctx.writeResource("deletion", `deleted-${fedInstance(name)}`, {
           name,
           id: String(p.id),
@@ -1067,6 +1100,12 @@ export const behavior = {
             known: props.map((x) => x.name).join(", "),
           });
         }
+        if (given[DROP_GROUPS] === "true") {
+          ctx.logger.warning(
+            "{mapper} will delete Keycloak groups under {under} that the directory lacks, whenever it is synced",
+            { mapper: args.mapper, under: given["groups.path"] ?? "its groups.path" },
+          );
+        }
         const existing = await findMapper(client, p, args.mapper);
         if (!existing) {
           // Keycloak applies no defaults and refuses some of the missing ones; the admin console sends them all.
@@ -1109,6 +1148,17 @@ export const behavior = {
           ) {
             throw new Error(
               `Refusing to point ${args.mapper} away from the username: without a username mapper nobody can sign in through ${p.name}`,
+            );
+          }
+          const usernameAttr = first(multi(p.config), "usernameLDAPAttribute");
+          if (
+            first(have, "user.model.attribute") === "username" && given["ldap.attribute"] !== undefined &&
+            given["ldap.attribute"] !== usernameAttr
+          ) {
+            throw new Error(
+              `Refusing to set ${args.mapper}'s ldap.attribute to ${
+                given["ldap.attribute"]
+              }: it must match the provider's usernameAttribute (${usernameAttr}), or users read as having no username and listing users fails. Change usernameAttribute with update_ldap instead; Keycloak keeps this mapper in step`,
             );
           }
           if (!Object.entries(given).some(([k, v]) => first(have, k) !== v || (have[k]?.length ?? 0) !== 1)) {
@@ -1172,6 +1222,20 @@ export const behavior = {
           throw new Error(`${p.name} is disabled; enable it with update_ldap to sync`);
         }
         const direction = args.direction ?? "fromLdap";
+        const mc = multi(m.config);
+        if (direction === "fromLdap" && flag(mc, DROP_GROUPS, false)) {
+          const under = first(mc, "groups.path") ?? "/";
+          if (args.confirm !== args.mapper) {
+            throw new Error(
+              `${args.mapper} drops groups missing from the directory: this sync deletes every Keycloak group under ${under}${
+                under === "/" ? " (the whole realm's top level)" : ""
+              } that the directory does not have, with its members and roles. Pass confirm: ${
+                JSON.stringify(args.mapper)
+              } to go ahead`,
+            );
+          }
+          ctx.logger.warning("Groups under {under} that the directory lacks will be deleted", { under });
+        }
         if (direction === "toLdap") {
           const mode = first(multi(m.config), "mode");
           // Keycloak reports success and writes nothing in either case.

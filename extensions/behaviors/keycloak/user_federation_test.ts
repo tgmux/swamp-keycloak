@@ -211,7 +211,7 @@ Deno.test("changing which entry a user is needs confirm, as imported users can b
   assertEquals(writes(server, "/components/").length, 0);
   const t = await run(server, "update_ldap", { provider: "corp", uuidAttribute: "nsuniqueid", confirm: "corp" });
   assertEquals(written(t)[0].data.uuidAttribute, "nsuniqueid");
-  assert(JSON.stringify(t.getLogsByLevel("warning")).includes("deleted on next use"));
+  assert(JSON.stringify(t.getLogsByLevel("warning")).includes("renamed or deleted"));
 });
 
 Deno.test("update_ldap does not rename onto another provider's name", async () => {
@@ -288,6 +288,9 @@ Deno.test("delete_federation needs confirm, says how many users go with it, and 
   assertEquals(written(k)[0].data.usersKept, true);
   const dave = [...server.users.values()].find((u) => u.username === "dave")!;
   assertEquals(dave.federationLink, null);
+  // Only dave was imported: listing users to count them must not import the rest of the directory.
+  assertEquals(written(k)[0].data.importedUsers, 1);
+  assertEquals([...server.users.values()].map((u) => u.username).sort(), ["dave", "local"]);
 });
 
 Deno.test("the provider the definition's own account comes from is not disabled or deleted by accident", async () => {
@@ -460,4 +463,54 @@ Deno.test("list_federation lists providers but not their mappers", async () => {
   assertEquals(list.map((p) => p.name), ["a-ldap", "b-ldap"]);
   assertEquals(list[0].enabled, false);
   assertEquals(list[1].lastSyncAt, "2026-12-19T22:07:18.000Z");
+});
+
+Deno.test("delete_federation puts a provider back to enabled when the delete fails", async () => {
+  const server = new FakeKeycloak();
+  const p = server.addLdap("corp");
+  server.failNext = { prefix: `DELETE /admin/realms/demo/components/${p.id}`, status: 500 };
+  await assertRejects(() => run(server, "delete_federation", { provider: "corp", confirm: "corp" }));
+  assertEquals(providerConfig(server, "corp").enabled, ["true"]);
+});
+
+Deno.test("the username mapper's LDAP attribute stays the provider's usernameAttribute", async () => {
+  const server = new FakeKeycloak();
+  server.addLdap("corp");
+  await assertRejects(
+    () =>
+      run(server, "set_ldap_mapper", {
+        provider: "corp",
+        mapper: "username",
+        mapperType: "user-attribute-ldap-mapper",
+        config: { "ldap.attribute": "cn" },
+      }),
+    Error,
+    "must match the provider's usernameAttribute (uid)",
+  );
+  await run(server, "set_ldap_mapper", {
+    provider: "corp",
+    mapper: "username",
+    mapperType: "user-attribute-ldap-mapper",
+    config: { "ldap.attribute": "uid", "read.only": "true" },
+  });
+});
+
+Deno.test("a group sync that deletes groups needs confirm", async () => {
+  const server = new FakeKeycloak();
+  server.addLdap("corp");
+  const t = await run(server, "set_ldap_mapper", {
+    provider: "corp",
+    mapper: "groups",
+    mapperType: "group-ldap-mapper",
+    config: { "groups.dn": "ou=groups,dc=example,dc=org", "drop.non.existing.groups.during.sync": "true" },
+  });
+  assert(JSON.stringify(t.getLogsByLevel("warning")).includes("will delete Keycloak groups"));
+  await assertRejects(
+    () => run(server, "sync_ldap_mapper", { provider: "corp", mapper: "groups" }),
+    Error,
+    "the whole realm's top level",
+  );
+  assert(!server.log.some((l) => l.includes("/sync?direction=")));
+  await run(server, "sync_ldap_mapper", { provider: "corp", mapper: "groups", confirm: "groups" });
+  assert(server.log.some((l) => l.includes("/sync?direction=fedToKeycloak")));
 });

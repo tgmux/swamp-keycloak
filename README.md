@@ -289,15 +289,22 @@ Notes:
   does not reuse the stored password for them.
 - Changing `uuidAttribute`, `usernameAttribute`, `usersDn`, `userFilter`,
   `searchScope` or `userObjectClasses` needs `confirm` naming the provider.
-  Keycloak deletes each imported user it no longer finds with the new
-  settings, with its roles, groups and credentials, and imports it again as
-  a new user.
+  A new `uuidAttribute` makes Keycloak delete every imported user, with its
+  roles, groups and credentials, and import it again as a new user; a new
+  `usernameAttribute` renames every user, so they sign in with a new name;
+  the others delete imported users that no longer match.
 - Deleting a provider deletes the users imported from it, with their role
   mappings and group memberships. `keepUsers: true` unlinks them first: they
   stay as local users but have no password until one is set, and a later
   provider cannot import a directory user whose name a local user holds
   (`sync_users` counts these as `failed`). Groups imported by a group mapper
-  stay either way.
+  stay either way. The provider is disabled first: Keycloak answers a user
+  listing by importing every directory user from an enabled provider, which
+  would otherwise count, and keep, users who never signed in.
+- A group mapper with `drop.non.existing.groups.during.sync` deletes every
+  Keycloak group under its `groups.path` (by default the whole realm's top
+  level) that the directory lacks. `sync_ldap_mapper` needs `confirm` naming
+  the mapper to run one.
 - `sync_users` refuses a disabled provider or one with `importUsers: false`,
   which Keycloak would skip while reporting "already in progress". A sync of
   a large directory can outlast `timeoutMs`; it keeps running in Keycloak.
@@ -305,7 +312,9 @@ Notes:
   `givenName` with `set_ldap_mapper` if the directory has one.
 - Disabling or deleting the provider the definition's own account comes from
   is refused unless `allowSelf: true`, and so is changing how its users are
-  found. The username mapper cannot be removed or pointed elsewhere.
+  found. The username mapper cannot be removed or pointed elsewhere, and its
+  `ldap.attribute` must stay the provider's `usernameAttribute` (change that
+  with `update_ldap`; Keycloak updates the mapper to match).
 
 ## Realm: settings, events, export, health
 

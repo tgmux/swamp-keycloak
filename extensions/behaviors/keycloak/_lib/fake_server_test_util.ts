@@ -654,6 +654,19 @@ export class FakeKeycloak {
     // ---- users
     if (seg[0] === "users") {
       if (seg.length === 1 && m === "GET") {
+        // Keycloak answers a plain listing by also searching each enabled, importing LDAP provider,
+        // importing every directory user it finds.
+        if (!["username", "email", "search", "idpAlias", "q"].some((k) => q.has(k))) {
+          for (const c of this.components.values()) {
+            const cfg = c.config as Record<string, string[]>;
+            if (c.providerId !== "ldap" || cfg.enabled?.[0] === "false" || cfg.importEnabled?.[0] === "false") continue;
+            for (const name of this.directory.users) {
+              if (![...this.users.values()].some((u) => u.username === name)) {
+                this.addUser(name, { federationLink: c.id });
+              }
+            }
+          }
+        }
         let list = [...this.users.values()];
         const exact = q.get("exact") === "true";
         if (q.get("username")) {
