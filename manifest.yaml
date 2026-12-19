@@ -1,12 +1,12 @@
 manifestVersion: 1
 name: "@dodgy-cloud/keycloak"
-version: "2026.12.18.3"
+version: "2026.12.19.1"
 license: "MIT"
 repository: "https://github.com/tgmux/swamp-keycloak"
 description: |
   Manage Keycloak through its Admin REST API: users, groups and roles of a
-  realm, its applications (clients), its identity providers, and realms
-  themselves (settings, events, export, health).
+  realm, its applications (clients), its identity providers, its LDAP user
+  federation, and realms themselves (settings, events, export, health).
 
   - @dodgy-cloud/keycloak/identity: list, create, update, enable, disable and
     delete users; set passwords, send required-action emails, end sessions;
@@ -29,6 +29,12 @@ description: |
     login flows); list the users linked through a provider; add, update and
     remove provider mappers. Records carry the redirect URI to register at
     the provider.
+  - @dodgy-cloud/keycloak/user-federation: list, read, add, update and
+    delete LDAP and Active Directory providers (bind password from the
+    vault, connection tested before it is saved, vendor defaults); test a
+    provider; import users now (full or changed); add, update, remove and
+    sync attribute, group and role mappers. Deleting can keep the imported
+    users as local ones.
 
   Signs in with a service-account client (client credentials) or, for
   bootstrapping, an admin user (password grant); secrets come from a vault and
@@ -55,6 +61,7 @@ behaviors:
   - keycloak/realm.ts
   - keycloak/clients.ts
   - keycloak/identity_providers.ts
+  - keycloak/user_federation.ts
 additionalFiles:
   - README.md
   - LICENSE
@@ -67,3 +74,4 @@ labels:
   - oidc
   - users
   - administration
+  - ldap

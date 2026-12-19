@@ -1,7 +1,7 @@
 # @dodgy-cloud/keycloak
 
 Manage [Keycloak](https://www.keycloak.org/) from swamp through its Admin REST
-API. The extension has four behavior types that share one client and one set of
+API. The extension has five behavior types that share one client and one set of
 connection settings:
 
 | Type                             | Use it for                                                                                                                                  |
@@ -10,6 +10,7 @@ connection settings:
 | `@dodgy-cloud/keycloak/realm`    | Realms themselves: list, read, create, patch settings, event capture, reading events, export, health                                        |
 | `@dodgy-cloud/keycloak/clients`  | One realm's applications: OIDC and SAML clients, their flows and URIs, secrets, client scopes, protocol mappers                            |
 | `@dodgy-cloud/keycloak/identity-providers` | One realm's external logins: OIDC, SAML and social providers, their secrets and login flows, linked users, provider mappers   |
+| `@dodgy-cloud/keycloak/user-federation` | One realm's LDAP and Active Directory providers: connection and bind password, tests, user sync, attribute, group and role mappers |
 
 Every method records what it read or changed, so workflows can branch on the
 result with CEL. Changes are idempotent: creating something that exists,
@@ -239,6 +240,73 @@ Notes:
 - Login flows (`firstBrokerLoginFlow`, `postBrokerLoginFlow`) are checked to
   exist; Keycloak answers an unknown one with a bare server error.
 
+## User federation: LDAP and Active Directory
+
+```sh
+swamp behavior create @dodgy-cloud/keycloak/user-federation sso-acme-ldap \
+  --global-arg url=https://sso.example.com --global-arg realm=acme \
+  --global-arg clientId=swamp --global-arg 'clientSecret=${{ vault.get(default, KEYCLOAK_CLIENT_SECRET) }}'
+
+swamp behavior run sso-acme-ldap create_ldap --input provider=corp-ad --input vendor=ad \
+  --input connectionUrl=ldaps://dc1.corp.example.com \
+  --input 'bindDn=CN=keycloak,OU=Service Accounts,DC=corp,DC=example,DC=com' \
+  --input 'bindCredential=${{ vault.get(default, LDAP_BIND_PASSWORD) }}' \
+  --input 'usersDn=OU=Staff,DC=corp,DC=example,DC=com' --input searchScope=subtree \
+  --input changedSyncPeriodSeconds=3600
+swamp behavior run sso-acme-ldap sync_users --input provider=corp-ad --input mode=full
+swamp behavior run sso-acme-ldap set_ldap_mapper --input provider=corp-ad --input mapper=groups \
+  --input mapperType=group-ldap-mapper \
+  --input 'config={"groups.dn": "OU=Groups,DC=corp,DC=example,DC=com"}'
+swamp behavior run sso-acme-ldap sync_ldap_mapper --input provider=corp-ad --input mapper=groups
+```
+
+| Method                                   | What it does                                                                                       |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `list_federation`                        | LDAP and Kerberos providers, with their address, edit mode and last sync                           |
+| `get_federation`                         | Settings and mappers; never the bind password                                                      |
+| `create_ldap`                            | Test the connection and bind, then add the provider (an existing name is recorded unchanged)       |
+| `update_ldap`                            | Only the settings named change; new connection settings or a new bind password are tested first   |
+| `test_ldap`                              | Connect and bind with the stored settings; `failOnError` fails the run                             |
+| `sync_users`                             | Import users now: `mode: full`, or `changed` since the last sync                                   |
+| `delete_federation`                      | Delete, with `confirm`; imported users go with it unless `keepUsers: true`                         |
+| `set_ldap_mapper` / `remove_ldap_mapper` | Map LDAP attributes, groups and roles; new mappers get the type's defaults                         |
+| `sync_ldap_mapper`                       | Import a group or role mapper's groups or roles (`fromLdap`), or write them (`toLdap`)             |
+
+Notes:
+
+- Pass `bindCredential` from a vault, as above; records say only
+  `hasBindCredential`. Keycloak connects to the directory itself, so
+  `connectionUrl` must be reachable from the Keycloak server.
+- `vendor` (`ad`, `rhds`, `tivoli`, `edirectory`, `other`) fills in the
+  username, RDN and UUID attributes and object classes; the arguments of the
+  same names override them. `editMode` defaults to `READ_ONLY`.
+- Keycloak saves a provider update before checking it, and accepts one that
+  removes a setting the provider cannot work without. `update_ldap` sends the
+  whole provider back, refuses to remove `connectionUrl`, `usersDn`, the
+  attribute settings, `editMode` or the bind password, and tests new
+  connection settings before saving them (`test: false` skips the test). A
+  new `connectionUrl` or `bindDn` needs `bindCredential` again: Keycloak
+  does not reuse the stored password for them.
+- Changing `uuidAttribute`, `usernameAttribute`, `usersDn`, `userFilter`,
+  `searchScope` or `userObjectClasses` needs `confirm` naming the provider.
+  Keycloak deletes each imported user it no longer finds with the new
+  settings, with its roles, groups and credentials, and imports it again as
+  a new user.
+- Deleting a provider deletes the users imported from it, with their role
+  mappings and group memberships. `keepUsers: true` unlinks them first: they
+  stay as local users but have no password until one is set, and a later
+  provider cannot import a directory user whose name a local user holds
+  (`sync_users` counts these as `failed`). Groups imported by a group mapper
+  stay either way.
+- `sync_users` refuses a disabled provider or one with `importUsers: false`,
+  which Keycloak would skip while reporting "already in progress". A sync of
+  a large directory can outlast `timeoutMs`; it keeps running in Keycloak.
+- Keycloak's default "first name" mapper reads `cn`; point it at
+  `givenName` with `set_ldap_mapper` if the directory has one.
+- Disabling or deleting the provider the definition's own account comes from
+  is refused unless `allowSelf: true`, and so is changing how its users are
+  found. The username mapper cannot be removed or pointed elsewhere.
+
 ## Realm: settings, events, export, health
 
 Methods act on the definition's realm; pass `realmName` to act on another.
@@ -287,7 +355,7 @@ steps:
     task: { type: behavior, behavior: oncall, methodName: page }
 ```
 
-Record names: `user-<username>`, `client-<clientId>`, `secret-<clientId>`, `idp-<alias>`, `linked-idp-<alias>`, `group-<path parts joined by .>`,
+Record names: `user-<username>`, `client-<clientId>`, `secret-<clientId>`, `idp-<alias>`, `linked-idp-<alias>`, `federation-<name>`, `sync-<name>`, `ldap-test-<name>`, `group-<path parts joined by .>`,
 `role-realm.<name>`, `role-client.<clientId>.<name>`, `realm-<realm>`,
 `change-<realm>`, `health-<realm>`, `events-user-<realm>`,
 `events-admin-<realm>`, and `users-list`, `groups-list`, `roles-list` for
@@ -300,7 +368,10 @@ apart on macOS and Windows): group `/Engineering` is `group-%45ngineering`.
 `dev/up.sh` starts a disposable Keycloak 26.4 in podman on
 http://127.0.0.1:18180 (admin / admin) with a `swamp` service-account client
 (secret `swamp-dev-secret`) and the management interface on
-http://127.0.0.1:19100. `dev/down.sh` removes it.
+http://127.0.0.1:19100, and an OpenLDAP beside it that Keycloak reaches as
+`ldap://swamp-ldap-dev:389` (bind `cn=admin,dc=example,dc=org` with
+`dev-ldap-secret`; users alice, bob and carol, password `password`, and group
+engineers). `NO_LDAP=1` skips the directory. `dev/down.sh` removes both.
 
 ```sh
 deno task check && deno task lint && deno task test

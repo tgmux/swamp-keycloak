@@ -28,6 +28,38 @@ export function fakeJwt(claims: Obj): string {
   return `${b64({ alg: "none" })}.${b64(claims)}.sig`;
 }
 
+const USER_STORAGE = "org.keycloak.storage.UserStorageProvider";
+const LDAP_MAPPER = "org.keycloak.storage.ldap.mappers.LDAPStorageMapper";
+const prop = (
+  name: string,
+  label: string,
+  type = "String",
+  defaultValue: unknown = null,
+  options: string[] | null = null,
+  required = false,
+) => ({ name, label, type, defaultValue, options, required });
+/** A few LDAP mapper types, as sub-component-types describes them. */
+const FAKE_MAPPER_TYPES = [
+  {
+    id: "user-attribute-ldap-mapper",
+    properties: [
+      prop("user.model.attribute", "User Model Attribute", "String", null, null, true),
+      prop("ldap.attribute", "LDAP Attribute", "String", null, null, true),
+      prop("read.only", "Read Only", "boolean", "false"),
+    ],
+  },
+  {
+    id: "group-ldap-mapper",
+    properties: [
+      prop("groups.dn", "LDAP Groups DN", "String", null, null, true),
+      prop("group.name.ldap.attribute", "Group Name LDAP Attribute", "String", "cn"),
+      prop("mode", "Mode", "List", "READ_ONLY", ["LDAP_ONLY", "IMPORT", "READ_ONLY"]),
+      prop("preserve.group.inheritance", "Preserve Group Inheritance", "boolean", "true"),
+    ],
+  },
+  { id: "hardcoded-ldap-role-mapper", properties: [prop("role", "Role", "String", null, null, true)] },
+];
+
 /** A fake Keycloak with one realm (`demo`) plus `master`. */
 export class FakeKeycloak {
   base = "https://sso.example.com";
@@ -229,6 +261,60 @@ export class FakeKeycloak {
     return p;
   }
 
+  /** Components (user federation providers and their mappers) by id; bind passwords are kept apart. */
+  components = new Map<string, Obj>();
+  componentSecrets = new Map<string, string>();
+  /** The one directory the fake LDAP server serves, and the users in it. */
+  directory = {
+    url: "ldap://ldap.example.com:389",
+    bindDn: "cn=admin,dc=example,dc=org",
+    password: "ldap-pw",
+    users: ["alice", "bob", "carol"],
+  };
+
+  /** Adds an LDAP provider directly (config values as plain strings), with Keycloak's default username mapper. */
+  addLdap(name: string, config: Record<string, string> = {}, secret = "ldap-pw"): Obj {
+    const id = fakeId();
+    const cfg: Record<string, string[]> = {
+      vendor: ["other"],
+      connectionUrl: [this.directory.url],
+      bindDn: [this.directory.bindDn],
+      authType: ["simple"],
+      usersDn: ["ou=people,dc=example,dc=org"],
+      usernameLDAPAttribute: ["uid"],
+      rdnLDAPAttribute: ["uid"],
+      uuidLDAPAttribute: ["entryUUID"],
+      userObjectClasses: ["inetOrgPerson, organizationalPerson"],
+      editMode: ["READ_ONLY"],
+    };
+    for (const [k, v] of Object.entries(config)) cfg[k] = [v];
+    const p: Obj = { id, name, providerId: "ldap", providerType: USER_STORAGE, parentId: "realm-demo", config: cfg };
+    this.components.set(id, p);
+    if (secret) this.componentSecrets.set(id, secret);
+    this.#defaultMappers(id);
+    return p;
+  }
+
+  #defaultMappers(parentId: string) {
+    for (const [name, attr, model] of [["username", "uid", "username"], ["email", "mail", "email"]]) {
+      const id = fakeId();
+      this.components.set(id, {
+        id,
+        name,
+        providerId: "user-attribute-ldap-mapper",
+        providerType: LDAP_MAPPER,
+        parentId,
+        config: { "ldap.attribute": [attr], "user.model.attribute": [model], "read.only": ["true"] },
+      });
+    }
+  }
+
+  #component(p: Obj): Obj {
+    const out = structuredClone(p);
+    if (this.componentSecrets.has(String(p.id))) (out.config as Obj).bindCredential = ["**********"];
+    return out;
+  }
+
   /** Fail the next request whose line starts with prefix. */
   failNext: { prefix: string; status: number; message?: string } | null = null;
 
@@ -419,6 +505,149 @@ export class FakeKeycloak {
         }
         if (m === "DELETE") this.idpMappers.set(a, list.filter((x) => x !== mapper));
         return json(null, 204);
+      }
+    }
+
+    // ---- user federation
+    if (seg[0] === "components") {
+      if (seg.length === 1 && m === "GET") {
+        const list = [...this.components.values()].filter((c) =>
+          (!q.get("type") || c.providerType === q.get("type")) &&
+          (q.get("parent") ? c.parentId === q.get("parent") : c.parentId === "realm-demo") &&
+          (!q.get("name") || c.name === q.get("name"))
+        );
+        return json(list.map((c) => this.#component(c)));
+      }
+      if (seg.length === 1 && m === "POST") {
+        const known = b.providerType === USER_STORAGE
+          ? ["ldap", "kerberos"]
+          : b.providerType === LDAP_MAPPER
+          ? FAKE_MAPPER_TYPES.map((t) => t.id)
+          : [];
+        if (!known.includes(String(b.providerId))) {
+          return json({ error: "Invalid provider type or no such provider" }, 400);
+        }
+        const cfg = structuredClone((b.config ?? {}) as Record<string, string[]>);
+        if (b.providerId === "ldap" && !cfg.editMode?.length) return err(400, "Edit Mode is mandatory");
+        if (b.providerType === LDAP_MAPPER) {
+          const t = FAKE_MAPPER_TYPES.find((x) => x.id === b.providerId)!;
+          for (const prop of t.properties.filter((x) => x.required || x.name === "mode")) {
+            if (!cfg[prop.name]?.length) return err(400, `Missing configuration for ${prop.label}`);
+          }
+        }
+        const id = fakeId();
+        if (cfg.bindCredential?.length) {
+          this.componentSecrets.set(id, cfg.bindCredential[0]);
+          delete cfg.bindCredential;
+        }
+        this.components.set(id, {
+          id,
+          name: b.name,
+          providerId: b.providerId,
+          providerType: b.providerType,
+          parentId: b.parentId ?? "realm-demo",
+          config: cfg,
+        });
+        if (b.providerId === "ldap") this.#defaultMappers(id);
+        return created(`${this.base}/admin/realms/demo/components/${id}`);
+      }
+      const c = this.components.get(seg[1]);
+      if (!c) return json({ error: "Could not find component" }, 404);
+      if (seg[2] === "sub-component-types") return json(FAKE_MAPPER_TYPES);
+      if (m === "GET") return json(this.#component(c));
+      if (m === "DELETE") {
+        for (const [id, x] of this.components) if (x.parentId === c.id) this.components.delete(id);
+        for (const [id, u] of this.users) if (u.federationLink === c.id) this.users.delete(id);
+        this.components.delete(String(c.id));
+        this.componentSecrets.delete(String(c.id));
+        return json(null, 204);
+      }
+      if (m === "PUT") {
+        // Keycloak merges config key by key (an empty list removes a key), keeps a masked password,
+        // and saves the change before it fails on a missing providerId or providerType.
+        const cfg = c.config as Record<string, string[]>;
+        for (const [k, v] of Object.entries((b.config ?? {}) as Record<string, string[]>)) {
+          if (!v.length) {
+            delete cfg[k];
+            if (k === "bindCredential") this.componentSecrets.delete(String(c.id));
+          } else if (k === "bindCredential") {
+            if (v[0] !== "**********") this.componentSecrets.set(String(c.id), v[0]);
+          } else cfg[k] = v;
+        }
+        if (cfg.bindCredential === undefined && !this.componentSecrets.has(String(c.id))) delete cfg.bindCredential;
+        if (b.name) c.name = b.name;
+        if (!b.providerType || !b.providerId) {
+          return json(
+            { error: "unknown_error", error_description: "For more on this error consult the server log." },
+            500,
+          );
+        }
+        return json(null, 204);
+      }
+    }
+    if (path === "/testLDAPConnection" && m === "POST") {
+      const d = this.directory;
+      // Keycloak swaps the stored password in for the mask only while the URL is the stored one.
+      const stored = b.componentId ? this.components.get(String(b.componentId)) : undefined;
+      const storedUrl = ((stored?.config as Obj | undefined)?.connectionUrl as string[] | undefined)?.[0];
+      const pw = b.bindCredential === "**********" && stored && storedUrl === b.connectionUrl
+        ? this.componentSecrets.get(String(b.componentId))
+        : b.bindCredential;
+      if (!/^ldaps?:\/\//.test(String(b.connectionUrl))) return err(400, "MalformedURL");
+      if (b.connectionUrl !== d.url) return err(400, "UnknownHost");
+      if (b.action === "testAuthentication" && (b.bindDn !== d.bindDn || pw !== d.password)) {
+        return err(400, "AuthenticationFailure");
+      }
+      return json(null, 204);
+    }
+    if (seg[0] === "user-storage") {
+      const c = this.components.get(seg[1]);
+      if (!c) return json({ error: "Could not find component" }, 404);
+      const cfg = c.config as Record<string, string[]>;
+      if (seg[2] === "unlink-users") {
+        for (const u of this.users.values()) if (u.federationLink === c.id) u.federationLink = null;
+        return json(null, 204);
+      }
+      if (seg[2] === "sync") {
+        if (cfg.enabled?.[0] === "false" || cfg.importEnabled?.[0] === "false") {
+          return json({
+            ignored: true,
+            added: 0,
+            updated: 0,
+            removed: 0,
+            failed: 0,
+            status: "Synchronization ignored as it's already in progress",
+          });
+        }
+        let added = 0, updated = 0, failed = 0;
+        for (const name of this.directory.users) {
+          const u = [...this.users.values()].find((x) => x.username === name);
+          if (!u) {
+            this.addUser(name, { federationLink: c.id });
+            added++;
+          } else if (u.federationLink === c.id) updated++;
+          else failed++;
+        }
+        return json({
+          ignored: false,
+          added,
+          updated,
+          removed: 0,
+          failed,
+          status: `${added} imported users, ${updated} updated users`,
+        });
+      }
+      if (seg[2] === "mappers") {
+        const mp = this.components.get(seg[3]);
+        if (!mp || mp.parentId !== c.id) return json({ error: "Mapper model not found" }, 404);
+        return json({
+          ignored: false,
+          added: 1,
+          updated: 0,
+          removed: 0,
+          failed: 0,
+          status: "1 imported groups, 0 updated groups, 0 removed groups",
+        });
       }
     }
 
