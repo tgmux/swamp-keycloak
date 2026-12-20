@@ -74,6 +74,21 @@ const FORBIDDEN_KEYS = new Set([
   "organizations",
 ]);
 
+/**
+ * Realm keys that choose a login flow. Keycloak accepts a flow of the wrong
+ * kind, or one that lets users in without a password, so they are set with
+ * the authentication type's bind_flow, which checks.
+ */
+const FLOW_BINDING_KEYS = new Set([
+  "browserFlow",
+  "directGrantFlow",
+  "registrationFlow",
+  "resetCredentialsFlow",
+  "clientAuthenticationFlow",
+  "dockerAuthenticationFlow",
+  "firstBrokerLoginFlow",
+]);
+
 const PatchRealmArgs = z.object({
   realmName: realmArg,
   patch: z.record(z.string(), z.unknown()).describe(
@@ -300,6 +315,14 @@ export const behavior = {
             `patch_realm cannot change ${
               forbidden.join(", ")
             }: realm identity and collections (users, clients, roles, groups, ...) have their own methods`,
+          );
+        }
+        const flowKeys = keys.filter((k) => FLOW_BINDING_KEYS.has(k));
+        if (flowKeys.length) {
+          throw new Error(
+            `patch_realm cannot change ${
+              flowKeys.join(", ")
+            }: use bind_flow of @dodgy-cloud/keycloak/authentication, which checks the flow is of the right kind and cannot let users in without a password`,
           );
         }
         const { rep } = await readRealm(client);

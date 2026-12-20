@@ -5,6 +5,7 @@ import { behavior as realmBehavior } from "./realm.ts";
 import { behavior as clientsBehavior } from "./clients.ts";
 import { behavior as idpBehavior } from "./identity_providers.ts";
 import { behavior as federationBehavior } from "./user_federation.ts";
+import { behavior as authBehavior } from "./authentication.ts";
 import { GlobalArgsSchema } from "./_lib/common.ts";
 import { FakeKeycloak } from "./_lib/fake_server_test_util.ts";
 
@@ -41,7 +42,7 @@ Deno.test("no method argument shares a name with a global argument", () => {
   // swamp routes --input values between global and method arguments by name,
   // so a shared name could, say, send the admin password as a user's password.
   const globals = new Set(Object.keys(GlobalArgsSchema.shape));
-  for (const b of [behavior, realmBehavior, clientsBehavior, idpBehavior, federationBehavior]) {
+  for (const b of [behavior, realmBehavior, clientsBehavior, idpBehavior, federationBehavior, authBehavior]) {
     for (const [name, m] of Object.entries(b.methods as Record<string, { arguments: { shape: object } }>)) {
       const clash = Object.keys(m.arguments.shape).filter((k) => globals.has(k));
       assertEquals(clash, [], `${b.type} ${name} reuses global argument name(s)`);

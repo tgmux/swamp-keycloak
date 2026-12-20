@@ -1,7 +1,7 @@
 # @dodgy-cloud/keycloak
 
 Manage [Keycloak](https://www.keycloak.org/) from swamp through its Admin REST
-API. The extension has five behavior types that share one client and one set of
+API. The extension has six behavior types that share one client and one set of
 connection settings:
 
 | Type                             | Use it for                                                                                                                                  |
@@ -11,6 +11,7 @@ connection settings:
 | `@dodgy-cloud/keycloak/clients`  | One realm's applications: OIDC and SAML clients, their flows and URIs, secrets, client scopes, protocol mappers                            |
 | `@dodgy-cloud/keycloak/identity-providers` | One realm's external logins: OIDC, SAML and social providers, their secrets and login flows, linked users, provider mappers   |
 | `@dodgy-cloud/keycloak/user-federation` | One realm's LDAP and Active Directory providers: connection and bind password, tests, user sync, attribute, group and role mappers |
+| `@dodgy-cloud/keycloak/authentication` | How one realm's users sign in: login flows and their steps, which flow the realm and each client uses, required actions |
 
 Every method records what it read or changed, so workflows can branch on the
 result with CEL. Changes are idempotent: creating something that exists,
@@ -316,6 +317,78 @@ Notes:
   `ldap.attribute` must stay the provider's `usernameAttribute` (change that
   with `update_ldap`; Keycloak updates the mapper to match).
 
+## Authentication: login flows and required actions
+
+```sh
+swamp behavior create @dodgy-cloud/keycloak/authentication sso-acme-auth \
+  --global-arg url=https://sso.example.com --global-arg realm=acme \
+  --global-arg clientId=swamp --global-arg 'clientSecret=${{ vault.get(default, KEYCLOAK_CLIENT_SECRET) }}'
+
+# Require OTP for everyone: copy the built-in browser flow, change the copy, bind it.
+swamp behavior run sso-acme-auth copy_flow --input flow=browser --input 'newName=browser with otp'
+swamp behavior run sso-acme-auth set_step --input 'flow=browser with otp' \
+  --input 'step=browser with otp Browser - Conditional 2FA' --input requirement=REQUIRED
+swamp behavior run sso-acme-auth bind_flow --input binding=browser --input 'flow=browser with otp'
+
+# Send users of one app straight to the corporate identity provider.
+swamp behavior run sso-acme-auth copy_flow --input flow=browser --input 'newName=intranet login'
+swamp behavior run sso-acme-auth set_step --input 'flow=intranet login' \
+  --input 'step=Identity Provider Redirector' --input 'config={"defaultProvider": "corp-sso"}'
+swamp behavior run sso-acme-auth bind_flow --input binding=browser --input 'flow=intranet login' --input client=intranet
+
+swamp behavior run sso-acme-auth set_required_action --input action=TERMS_AND_CONDITIONS \
+  --input enabled=true --input defaultAction=true
+```
+
+| Method                        | What it does                                                                                                                                                                                                                            |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_flows`                  | Top-level flows, where each is used, and the realm's flow for each binding                                                                                                                                                              |
+| `get_flow`                    | Steps (as paths such as `forms > OTP Form`) with their settings, where the flow is used, and a safety assessment                                                                                                                        |
+| `copy_flow` / `create_flow`   | Copy a flow (usually a built-in one) or create an empty one; an existing name is recorded unchanged                                                                                                                                     |
+| `update_flow` / `delete_flow` | Rename (bindings follow) or describe a flow; delete one nothing uses, with `confirm`                                                                                                                                                    |
+| `add_step`                    | Add an authenticator or sub-flow, optionally turned on (`requirement`), placed (`position`) and configured                                                                                                                              |
+| `set_step`                    | Change a step's requirement, position or settings                                                                                                                                                                                       |
+| `remove_step`                 | Remove a step; a sub-flow with steps in it needs `confirm` naming it                                                                                                                                                                    |
+| `bind_flow`                   | Choose the realm's flow for `browser`, `directGrant`, `registration`, `resetCredentials`, `clientAuthentication`, `docker` or `firstBrokerLogin`; with `client`, that client's browser or direct grant override (`flow: ""` removes it) |
+| `list_required_actions`       | Required actions: enabled, default for new users, order, settings; and unregistered ones                                                                                                                                                |
+| `set_required_action`         | Turn one on or off, make it default for new users, move it, or change its settings (registering it if needed)                                                                                                                           |
+| `list_step_types`             | Authenticators, form actions and client authenticators the server offers; with `provider`, its settings                                                                                                                                 |
+
+Steps are named by display name, authenticator id, sub-flow alias or execution id; when a name is not unique in the
+flow, pass `parent` (the sub-flow's alias, `""` for the top level) or the id.
+
+Notes:
+
+- **Every change to a flow in use is checked.** Keycloak accepts flows that sign people in without a password: with the
+  Password step of a direct grant flow disabled, it issues tokens for any password. Before changing a step, or binding a
+  flow, the type works out every way through the flow (required steps in order, conditional sub-flows run or skipped,
+  one alternative) and refuses a change that leaves a browser, direct grant, reset credentials or docker flow in use
+  letting a user in by naming an account alone, or letting nobody in, unless `confirm` names the flow. A client
+  authentication flow left with no client authenticator is refused the same way. `get_flow` records the result as
+  `assessment`. Steps it does not know (custom authenticators) count as proof, so it flags only what it knows to be
+  unsafe.
+- When a level of a flow has a REQUIRED or CONDITIONAL step, Keycloak skips its ALTERNATIVE steps. A conditional
+  sub-flow added to the top of the browser flow therefore turns off the cookie, the identity provider redirector and the
+  login form; the check catches this, and `set_step` warns when REQUIRED and ALTERNATIVE steps end up side by side.
+- Changing the flow this definition itself signs in through (the client authentication flow, or with `username` the
+  direct grant flow, in the realm it signs in to) is refused unless `allowSelf: true`. With it, the definition signs in
+  again after the change, and undoes the change with the token it still holds if that fails.
+- Keycloak resets fields left out of an update: a step without its priority moves to the top, a step's settings lose
+  their name, and a required action loses its alias and name, after which the admin API cannot read, change or delete
+  it. Every update here sends the whole object back. `list_required_actions` warns about actions already broken this way
+  (`alias: null`).
+- Keycloak also stores a requirement a step does not offer, a flow of the wrong kind in a binding, and settings on a
+  step that has none; these are refused up front, and settings are checked against the provider's declared types before
+  anything is written. Secret settings (such as a reCAPTCHA secret) are refused: set them in the admin console.
+- Built-in flows cannot be deleted, renamed, or have steps added or removed; their requirements and settings can be
+  changed, but copying them first is safer. `add_step` adds steps DISABLED unless `requirement` is given; a step it adds
+  and then cannot set up is removed again.
+- A flow in use cannot be deleted; `delete_flow` names its users. Identity providers' first and post broker login flows
+  are set with `update_idp` of the identity-providers type. `patch_realm` refuses the realm's flow binding keys and
+  points here.
+- OTP and WebAuthn policies are realm settings: set them with `patch_realm`, e.g.
+  `patch={"otpPolicyDigits": 8, "otpPolicyPeriod": 30}` or `{"webAuthnPolicyUserVerificationRequirement": "required"}`.
+
 ## Realm: settings, events, export, health
 
 Methods act on the definition's realm; pass `realmName` to act on another.
@@ -364,11 +437,11 @@ steps:
     task: { type: behavior, behavior: oncall, methodName: page }
 ```
 
-Record names: `user-<username>`, `client-<clientId>`, `secret-<clientId>`, `idp-<alias>`, `linked-idp-<alias>`, `federation-<name>`, `sync-<name>`, `ldap-test-<name>`, `group-<path parts joined by .>`,
+Record names: `user-<username>`, `client-<clientId>`, `secret-<clientId>`, `idp-<alias>`, `linked-idp-<alias>`, `federation-<name>`, `sync-<name>`, `ldap-test-<name>`, `flow-<alias>`, `deleted-flow-<alias>`, `group-<path parts joined by .>`,
 `role-realm.<name>`, `role-client.<clientId>.<name>`, `realm-<realm>`,
 `change-<realm>`, `health-<realm>`, `events-user-<realm>`,
-`events-admin-<realm>`, and `users-list`, `groups-list`, `roles-list` for
-listings. Characters other than lower-case letters, digits and a few safe
+`events-admin-<realm>`, and `users-list`, `groups-list`, `roles-list`,
+`flow-list`, `required-actions`, `step-types` for listings. Characters other than lower-case letters, digits and a few safe
 ones are %-escaped (upper case too, so names that differ only in case stay
 apart on macOS and Windows): group `/Engineering` is `group-%45ngineering`.
 

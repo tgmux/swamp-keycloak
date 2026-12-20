@@ -1,12 +1,13 @@
 manifestVersion: 1
 name: "@dodgy-cloud/keycloak"
-version: "2026.12.19.1"
+version: "2026.12.20.1"
 license: "MIT"
 repository: "https://github.com/tgmux/swamp-keycloak"
 description: |
   Manage Keycloak through its Admin REST API: users, groups and roles of a
   realm, its applications (clients), its identity providers, its LDAP user
-  federation, and realms themselves (settings, events, export, health).
+  federation, how its users sign in (login flows and required actions), and
+  realms themselves (settings, events, export, health).
 
   - @dodgy-cloud/keycloak/identity: list, create, update, enable, disable and
     delete users; set passwords, send required-action emails, end sessions;
@@ -35,6 +36,14 @@ description: |
     provider; import users now (full or changed); add, update, remove and
     sync attribute, group and role mappers. Deleting can keep the imported
     users as local ones.
+  - @dodgy-cloud/keycloak/authentication: list, read, copy, create, rename
+    and delete login flows; add, change (requirement, position, settings)
+    and remove their steps and sub-flows; choose the realm's and each
+    client's flows; turn required actions on or off, make them default,
+    reorder and configure them. Every change to a flow in use is checked,
+    and refused unless confirmed, if it would let users in without a
+    password or let nobody in; a change to the definition's own sign-in
+    flow is tested by signing in again and undone if that fails.
 
   Signs in with a service-account client (client credentials) or, for
   bootstrapping, an admin user (password grant); secrets come from a vault and
@@ -62,6 +71,7 @@ behaviors:
   - keycloak/clients.ts
   - keycloak/identity_providers.ts
   - keycloak/user_federation.ts
+  - keycloak/authentication.ts
 additionalFiles:
   - README.md
   - LICENSE
@@ -75,3 +85,4 @@ labels:
   - users
   - administration
   - ldap
+  - authentication

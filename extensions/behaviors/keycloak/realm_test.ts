@@ -63,6 +63,16 @@ Deno.test("patch_realm changes settings, merges nested objects and records befor
   assertEquals(server.realm.bruteForceProtected, true);
 });
 
+Deno.test("patch_realm refuses flow bindings, which bind_flow checks", async () => {
+  const server = new FakeKeycloak();
+  await assertRejects(
+    () => run(server, "patch_realm", { patch: { browserFlow: "clients" } }),
+    Error,
+    "use bind_flow of @dodgy-cloud/keycloak/authentication",
+  );
+  assertEquals(realmPuts(server), []);
+});
+
 Deno.test("patch_realm dry run changes nothing", async () => {
   const server = new FakeKeycloak();
   const t = await run(server, "patch_realm", { patch: { registrationAllowed: true }, dryRun: true });
