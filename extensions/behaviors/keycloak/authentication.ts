@@ -66,17 +66,25 @@ const BINDING_LABEL: Record<Binding, string> = {
 };
 
 /**
- * Steps that identify a user without proving anything. Every step not in
- * IDENTIFY, NEUTRAL or DENY counts as proof (a password, code, key,
- * certificate, session, email inbox, or a login at another provider),
- * custom ones included, so the check flags only what it knows is unsafe.
- * The broker steps (idp-create-user-if-unique, idp-auto-link, …) count as
- * proof: they only run after the user signed in at the identity provider.
+ * How the safety check treats each step. A step listed in none of these sets
+ * (a custom authenticator, say) counts as one that both identifies the user
+ * and proves it, so the check flags only what it knows to be unsafe.
  */
-const IDENTIFY = new Set([
-  "auth-username-form",
-  "direct-grant-validate-username",
-  "reset-credentials-choose-user",
+/** Steps that identify a user without proving anything. */
+const IDENTIFY = new Set(["auth-username-form", "direct-grant-validate-username", "reset-credentials-choose-user"]);
+/** First factors that check a user an earlier step identified, and fail when there is none. */
+const PROVE_USER = new Set(["auth-password-form", "direct-grant-validate-password", "reset-credential-email"]);
+/**
+ * Second factors, which need an identified user. In a browser flow a REQUIRED
+ * one lets a user who has not set it up yet do so on the spot, so it proves
+ * nothing about who they are; auth-conditional-otp-form can skip itself.
+ */
+const SECOND = new Set([
+  "auth-otp-form",
+  "auth-conditional-otp-form",
+  "webauthn-authenticator",
+  "auth-recovery-authn-code-form",
+  "direct-grant-validate-otp",
 ]);
 /** Steps that neither identify a user nor prove anything. */
 const NEUTRAL = new Set([
@@ -91,17 +99,46 @@ const NEUTRAL = new Set([
 ]);
 /** Steps that always fail. */
 const DENY = new Set(["deny-access-authenticator"]);
-/** Proof steps that check a user already identified by an earlier step, and fail when there is none. */
-const NEEDS_USER = new Set([
+/** Steps that need a browser, and fail in a direct grant or docker flow (so do the idp-* broker steps). */
+const BROWSER_ONLY = new Set([
+  "auth-cookie",
+  "auth-spnego",
+  "identity-provider-redirector",
+  "auth-username-password-form",
+  "auth-username-form",
   "auth-password-form",
   "auth-otp-form",
   "auth-conditional-otp-form",
+  "webauthn-authenticator",
+  "webauthn-authenticator-passwordless",
+  "auth-recovery-authn-code-form",
+  "auth-x509-client-username-form",
+  "organization",
+  "reset-credentials-choose-user",
+  "reset-credential-email",
+  "reset-password",
+  "reset-otp",
+]);
+/** Steps for direct grant only, which fail in a browser flow. */
+const DIRECT_ONLY = new Set([
+  "direct-grant-validate-username",
   "direct-grant-validate-password",
   "direct-grant-validate-otp",
-  "webauthn-authenticator",
-  "auth-recovery-authn-code-form",
-  "reset-credential-email",
+  "direct-grant-auth-x509-username",
 ]);
+/** Steps Keycloak adds already REQUIRED, since that is their only choice. */
+const REQUIRED_ONLY = new Set([
+  "auth-username-form",
+  "auth-username-password-form",
+  "direct-grant-validate-username",
+  "reset-credentials-choose-user",
+  "reset-credential-email",
+  "docker-http-basic-authenticator",
+  "idp-username-password-form",
+  "direct-grant-auth-x509-username",
+]);
+/** Links a login through an identity provider to an existing account with the same email, with no proof of owning it. */
+const AUTO_LINK = "idp-auto-link";
 const isCondition = (provider: string | null) => !!provider && provider.startsWith("conditional-");
 
 /** Required actions, and the steps that need them to set a credential up. */
@@ -144,14 +181,17 @@ const StepSchema = z.object({
 });
 
 const UseSchema = z.object({
-  kind: z.enum(["realm", "client", "identityProvider"]),
-  name: z.string().describe("The realm, the client's clientId, or the provider's alias"),
-  binding: z.string().describe("e.g. browser, direct grant, first broker login"),
+  kind: z.enum(["realm", "client", "identityProvider", "flow"]),
+  name: z.string().describe(
+    "The realm, the client's clientId, the provider's alias, or the flow using it as a sub-flow",
+  ),
+  binding: z.string().describe("e.g. browser, direct grant, first broker login, sub-flow"),
 });
 
 const AssessmentSchema = z.object({
+  checkedAs: z.string().describe("How the flow was checked: as a browser, direct grant or client authentication flow"),
   canSignIn: z.boolean().describe(
-    "Some way through the flow identifies a user (a client, for client authentication flows)",
+    "Some way through the flow identifies a user; for client authentication, public clients and clients with a secret can still authenticate",
   ),
   withoutProof: z.array(z.string()).nullable().describe(
     "Steps of a way through that identifies a user without checking a password or other proof; null when there is none. Matters for browser, direct grant, reset credentials and docker flows",
@@ -273,6 +313,16 @@ function buildTree(list: ApiObject[]): { top: Node[]; all: Node[] } {
 
 const pathOf = (n: Node): string => (n.parent ? `${pathOf(n.parent)} > ${n.name}` : n.name);
 
+/** How a flow is run: in a browser, by direct grant (or docker), or to authenticate a client. */
+type Mode = "browser" | "direct" | "client";
+const MODE_LABEL: Record<Mode, string> = {
+  browser: "browser",
+  direct: "direct grant",
+  client: "client authentication",
+};
+const modeOf = (b: Binding): Mode =>
+  b === "clientAuthentication" ? "client" : b === "directGrant" || b === "docker" ? "direct" : "browser";
+
 /**
  * States a way through a flow can be in, each with the steps that led there:
  * bit 1 = a user is identified, bit 2 = something was proven.
@@ -291,50 +341,77 @@ function union(a: Outcomes, b: Outcomes): Outcomes {
   return out;
 }
 
-function runLeaf(n: Node, states: Outcomes, clientFlow: boolean): Outcomes {
+function runLeaf(n: Node, states: Outcomes, mode: Mode, alternative: boolean): Outcomes {
   const p = n.provider ?? "";
   const out: Outcomes = new Map();
+  if (DENY.has(p)) return out;
+  if (mode === "direct" && (BROWSER_ONLY.has(p) || p.startsWith("idp-"))) return out;
+  if (mode === "browser" && DIRECT_ONLY.has(p)) return out;
   for (const [s, w] of states) {
     const via = [...w, n.name];
-    if (DENY.has(p)) continue;
-    if (clientFlow || (!IDENTIFY.has(p) && !NEUTRAL.has(p) && !NEEDS_USER.has(p))) keep(out, s | 3, via);
+    if (NEUTRAL.has(p)) keep(out, s, w);
     else if (IDENTIFY.has(p)) keep(out, s | 1, via);
-    else if (NEUTRAL.has(p)) keep(out, s, w);
-    else if (s & 1) keep(out, s | 2, via); // needs a user: fails when none is identified yet
+    else if (PROVE_USER.has(p)) {
+      if (s & 1) keep(out, s | 2, via);
+    } else if (SECOND.has(p)) {
+      if (!(s & 1)) continue; // needs a user identified first
+      keep(out, s | 2, via); // a user who has it set up proves it
+      // ...but in a browser a REQUIRED one lets a user without it set it up and carry on.
+      if (mode === "browser" && (!alternative || p === "auth-conditional-otp-form")) keep(out, s, w);
+    } else keep(out, s | 3, via);
   }
   return out;
 }
 
+const hasCondition = (n: Node) => n.children.some((c) => isCondition(c.provider) && c.requirement !== "DISABLED");
+
 /**
  * Runs one level of a flow from the given states, following Keycloak's
- * rules: condition steps only decide whether their sub-flow runs; when a
- * level has required or conditional steps its alternatives are ignored, and
- * those steps run in order, a conditional sub-flow possibly skipped;
- * otherwise one alternative is enough. An empty sub-flow does nothing.
+ * rules: condition steps only decide whether their sub-flow runs, and a
+ * conditional sub-flow with no enabled condition never runs; when a level
+ * has required or conditional steps its alternatives are ignored, and those
+ * steps run in order, a conditional sub-flow possibly skipped; otherwise one
+ * alternative is enough. An empty sub-flow does nothing.
  */
-function runLevel(children: Node[], states: Outcomes, clientFlow: boolean): Outcomes {
+function runLevel(children: Node[], states: Outcomes, mode: Mode): Outcomes {
   const live = children.filter((n) => n.requirement !== "DISABLED" && !isCondition(n.provider));
-  const run = (n: Node, from: Outcomes): Outcomes =>
-    n.subflow ? runLevel(n.children, from, clientFlow) : runLeaf(n, from, clientFlow);
+  const run = (n: Node, from: Outcomes, alt: boolean): Outcomes =>
+    n.subflow ? runLevel(n.children, from, mode) : runLeaf(n, from, mode, alt);
   const seq = live.filter((n) => n.requirement === "REQUIRED" || n.requirement === "CONDITIONAL");
   if (seq.length) {
     let acc = states;
-    for (const n of seq) acc = n.requirement === "CONDITIONAL" ? union(acc, run(n, acc)) : run(n, acc);
+    for (const n of seq) {
+      if (n.requirement !== "CONDITIONAL") acc = run(n, acc, false);
+      else if (n.subflow && hasCondition(n)) acc = union(acc, run(n, acc, false));
+    }
     return acc;
   }
   const alt = live.filter((n) => n.requirement === "ALTERNATIVE");
-  if (alt.length) return alt.reduce((m, n) => union(m, run(n, states)), new Map() as Outcomes);
+  if (alt.length) return alt.reduce((m, n) => union(m, run(n, states, true)), new Map() as Outcomes);
   return states;
+}
+
+/**
+ * Keycloak authenticates a client by running only the first REQUIRED client
+ * authenticator, or else the alternatives; public clients, and clients with
+ * a secret, need "Client Id and Secret" (client-secret) to be the one run.
+ */
+function clientSecretRuns(top: Node[]): boolean {
+  const live = top.filter((n) => !n.subflow && n.requirement !== "DISABLED");
+  const req = live.filter((n) => n.requirement === "REQUIRED");
+  if (req.length) return req[0].provider === "client-secret";
+  return live.some((n) => n.requirement === "ALTERNATIVE" && n.provider === "client-secret");
 }
 
 type Assessment = z.infer<typeof AssessmentSchema>;
 
-function assess(top: Node[], kind: string): Assessment {
-  const clientFlow = kind === "client-flow";
-  const out = runLevel(top, START(), clientFlow);
+function assess(top: Node[], mode: Mode): Assessment {
+  if (mode === "client") return { checkedAs: MODE_LABEL.client, canSignIn: clientSecretRuns(top), withoutProof: null };
+  const out = runLevel(top, START(), mode);
   return {
+    checkedAs: MODE_LABEL[mode],
     canSignIn: [...out.keys()].some((k) => (k & 1) === 1),
-    withoutProof: clientFlow ? null : out.get(1) ?? null,
+    withoutProof: out.get(1) ?? null,
   };
 }
 
@@ -365,16 +442,30 @@ async function requireFlow(client: KeycloakClient, ref: string): Promise<ApiObje
   );
 }
 
+/** A flow to send back: the whole of it (Keycloak refuses one without its alias), without its steps. */
+function flowRep(f: ApiObject, changes: ApiObject): ApiObject {
+  const { authenticationExecutions: _steps, ...rest } = f;
+  return { ...rest, ...changes };
+}
+
 async function readTree(client: KeycloakClient, alias: string) {
   const list = await client.get<ApiObject[]>(execsPath(alias));
   return buildTree(Array.isArray(list) ? list : []);
 }
 
-/** Where the realm, its clients and identity providers use flows. */
+/** Where the realm, its clients, its identity providers and other flows use flows. */
 interface Usage {
   realm: Partial<Record<Binding, string>>;
   clients: Array<{ id: string; clientId: string; overrides: Record<string, string> }>;
   idps: Array<{ alias: string; first: string | null; post: string | null }>;
+  /** Top-level flows. */
+  flows: ApiObject[];
+  /** Each top-level flow's executions, flattened as Keycloak lists them (sub-flows included). */
+  lists: Map<string, ApiObject[]>;
+  /** For a top-level flow used as a sub-flow of others, the ids of those flows. */
+  refs: Map<string, string[]>;
+  /** Flows whose steps Keycloak could not list. */
+  broken: string[];
 }
 
 async function readUsage(client: KeycloakClient): Promise<Usage> {
@@ -392,6 +483,32 @@ async function readUsage(client: KeycloakClient): Promise<Usage> {
   } catch (err) {
     if (!isApiStatus(err, 403)) throw err;
   }
+  const flows = await listFlows(client);
+  const ids = new Set(flows.map((f) => String(f.id)));
+  const lists = new Map<string, ApiObject[]>();
+  const refs = new Map<string, string[]>();
+  const broken: string[] = [];
+  for (const f of flows) {
+    let list: ApiObject[] = [];
+    try {
+      const l = await client.get<ApiObject[]>(execsPath(String(f.alias)));
+      list = Array.isArray(l) ? l : [];
+    } catch (err) {
+      // A flow holding a reference to a deleted flow cannot be listed; keep the rest usable.
+      if (!(err instanceof KeycloakApiError) || err.status < 500) throw err;
+      broken.push(String(f.alias));
+    }
+    lists.set(String(f.id), list);
+    // Another top-level flow can be used as a sub-flow (realm imports and other tools do this).
+    for (const e of list) {
+      const inner = str(e.flowId);
+      if (e.authenticationFlow === true && inner && ids.has(inner) && inner !== String(f.id)) {
+        const r = refs.get(inner) ?? [];
+        if (!r.includes(String(f.id))) r.push(String(f.id));
+        refs.set(inner, r);
+      }
+    }
+  }
   return {
     realm: bindings,
     clients: clients.map((c) => ({
@@ -404,11 +521,16 @@ async function readUsage(client: KeycloakClient): Promise<Usage> {
       first: str(p.firstBrokerLoginFlowAlias),
       post: str(p.postBrokerLoginFlowAlias),
     })),
+    flows,
+    lists,
+    refs,
+    broken,
   };
 }
 
 type Use = z.infer<typeof UseSchema> & { signIn: boolean; bindingKey: Binding | null };
 
+/** Where a flow is used directly: realm bindings, client overrides, identity providers, and other flows. */
 function usesOf(flow: ApiObject, usage: Usage, realm: string): Use[] {
   const alias = String(flow.alias);
   const id = String(flow.id);
@@ -426,26 +548,35 @@ function usesOf(flow: ApiObject, usage: Usage, realm: string): Use[] {
     }
   }
   for (const p of usage.idps) {
-    if (p.first === alias) {
-      out.push({
-        kind: "identityProvider",
-        name: p.alias,
-        binding: "first broker login",
-        signIn: false,
-        bindingKey: null,
-      });
+    for (const [which, a] of [["first broker login", p.first], ["post broker login", p.post]] as const) {
+      if (a === alias) {
+        out.push({ kind: "identityProvider", name: p.alias, binding: which, signIn: false, bindingKey: null });
+      }
     }
-    if (p.post === alias) {
-      out.push({
-        kind: "identityProvider",
-        name: p.alias,
-        binding: "post broker login",
-        signIn: false,
-        bindingKey: null,
-      });
+  }
+  for (const r of usage.refs.get(id) ?? []) {
+    const outer = usage.flows.find((f) => String(f.id) === r);
+    if (outer) {
+      out.push({ kind: "flow", name: String(outer.alias), binding: "sub-flow", signIn: false, bindingKey: null });
     }
   }
   return out;
+}
+
+/** The flow and every top-level flow that uses it, directly or not, as a sub-flow. */
+function reachedFlows(flow: ApiObject, usage: Usage): ApiObject[] {
+  const seen = new Set<string>([String(flow.id)]);
+  const queue = [String(flow.id)];
+  while (queue.length) {
+    for (const r of usage.refs.get(queue.shift()!) ?? []) {
+      if (!seen.has(r)) {
+        seen.add(r);
+        queue.push(r);
+      }
+    }
+  }
+  return [...seen].map((id) => usage.flows.find((f) => String(f.id) === id) ?? (id === String(flow.id) ? flow : null))
+    .filter((f): f is ApiObject => !!f);
 }
 
 const useText = (u: { kind: string; name: string; binding: string }) =>
@@ -453,28 +584,39 @@ const useText = (u: { kind: string; name: string; binding: string }) =>
     ? `the realm's ${u.binding} flow`
     : u.kind === "client"
     ? `the ${u.binding} flow of client ${u.name}`
+    : u.kind === "flow"
+    ? `a sub-flow of flow ${u.name}`
     : `the ${u.binding} flow of identity provider ${u.name}`;
 
-/** The flows this definition's own sign-in goes through, when it signs in to the realm it manages. */
-function ownFlows(
-  ctx: Ctx,
-  client: KeycloakClient,
-  usage: Usage,
-  flows: ApiObject[],
-): Array<{ id: string; why: string }> {
+/**
+ * The flows this definition's own sign-in goes through, when it signs in to
+ * the realm it manages: Keycloak checks its client through the client
+ * authentication flow on every grant, password grant included, and a
+ * password sign-in also goes through the direct grant flow.
+ */
+function ownFlows(ctx: Ctx, client: KeycloakClient, usage: Usage): Array<{ id: string; why: string }> {
   if (client.realm !== client.authRealm) return [];
-  const byAlias = (a: string | undefined) => flows.find((f) => f.alias === a);
+  const byAlias = (a: string | undefined) => usage.flows.find((f) => f.alias === a);
   const out: Array<{ id: string; why: string }> = [];
+  const myClient = ctx.globalArgs.clientId ?? "admin-cli";
+  const ca = byAlias(usage.realm.clientAuthentication);
+  if (ca) out.push({ id: String(ca.id), why: `this definition's client ${myClient} is authenticated through it` });
   if (ctx.globalArgs.username) {
-    const me = usage.clients.find((c) => c.clientId === (ctx.globalArgs.clientId ?? "admin-cli"));
+    const me = usage.clients.find((c) => c.clientId === myClient);
     const override = me?.overrides.direct_grant;
-    const f = override ? flows.find((x) => x.id === override) : byAlias(usage.realm.directGrant);
+    const f = override ? usage.flows.find((x) => x.id === override) : byAlias(usage.realm.directGrant);
     if (f) out.push({ id: String(f.id), why: "this definition signs in with a password through it" });
-  } else {
-    const f = byAlias(usage.realm.clientAuthentication);
-    if (f) out.push({ id: String(f.id), why: "this definition's client authenticates through it" });
   }
   return out;
+}
+
+/** The mode to record a flow's assessment in: how its uses run it. */
+function recordMode(flow: ApiObject, uses: Use[], all: Node[]): Mode {
+  if (flow.providerId === "client-flow") return "client";
+  const modes = uses.filter((u) => u.bindingKey && SIGN_IN.has(u.bindingKey)).map((u) => modeOf(u.bindingKey!));
+  if (modes.length) return modes.every((m) => m === "direct") ? "direct" : "browser";
+  // Not used to sign in: judge it by its steps.
+  return all.some((n) => DIRECT_ONLY.has(n.provider ?? "")) ? "direct" : "browser";
 }
 
 async function stepConfig(client: KeycloakClient, n: Node): Promise<ApiObject | null> {
@@ -511,8 +653,9 @@ async function writeFlow(ctx: Ctx, client: KeycloakClient, ref: string) {
       config: cfg ? redact(stringMap(cfg.config)) : null,
     });
   }
-  const assessment = assess(top, String(f.providerId));
-  const usedBy = usesOf(f, usage, client.realm).map(({ kind, name, binding }) => ({ kind, name, binding }));
+  const uses = usesOf(f, usage, client.realm);
+  const assessment = assess(top, recordMode(f, uses, all));
+  const usedBy = uses.map(({ kind, name, binding }) => ({ kind, name, binding }));
   const record = {
     alias: String(f.alias),
     id: String(f.id),
@@ -530,14 +673,23 @@ async function writeFlow(ctx: Ctx, client: KeycloakClient, ref: string) {
     steps: steps.length,
     uses: usedBy.length ? usedBy.map(useText).join("; ") : "nothing",
   });
-  if (
-    assessment.withoutProof &&
-    usedBy.some((u) => u.kind !== "identityProvider" && /browser|direct|reset|docker/.test(u.binding))
-  ) {
+  if (assessment.withoutProof && uses.some((u) => u.signIn)) {
     ctx.logger.warning(
       "Flow {alias} lets a user in by naming an account, with no password or other proof, through: {path}",
       { alias: record.alias, path: assessment.withoutProof.join(", ") },
     );
+  }
+  const autoLink = all.filter((n) => n.provider === AUTO_LINK && isOn(n));
+  if (autoLink.length) {
+    ctx.logger.warning(
+      "Flow {alias} has {step} on: it links a login through an identity provider to the existing account with the same email, without asking for that account's password. Use it only with providers you trust to verify email addresses",
+      { alias: record.alias, step: autoLink.map((n) => n.name).join(", ") },
+    );
+  }
+  if (usage.broken.length) {
+    ctx.logger.warning("Keycloak could not list the steps of flows {flows}; they may use a deleted flow", {
+      flows: usage.broken.join(", "),
+    });
   }
   return handle;
 }
@@ -699,85 +851,136 @@ function findSubflow(all: Node[], alias: string | undefined, flowAlias: string):
   return n;
 }
 
-/** A copy of the tree with one change applied, for checking before it is made. */
-function simulate(list: ApiObject[], change: (all: Node[]) => void): Node[] {
-  const t = buildTree(structuredClone(list));
-  change(t.all);
-  return t.top;
-}
+/**
+ * A change to a flow, applied to a copy of a tree for checking. `levels` are
+ * the sibling lists that make up the changed flow's top level in that tree:
+ * the tree's own top level, or, in a flow using it as a sub-flow, the
+ * children of that sub-flow step.
+ */
+type Change = (tree: { top: Node[]; all: Node[] }, levels: Node[][]) => void;
 
-function rawList(t: { all: Node[] }): ApiObject[] {
-  return t.all.map((n) => n.exec);
-}
+const siblingsIn = (tree: { top: Node[] }, n: Node) => (n.parent ? n.parent.children : tree.top);
+
+const setRequirement = (id: string, req: string): Change => (t) => {
+  for (const n of t.all.filter((x) => x.id === id)) n.requirement = req;
+};
+
+const moveStep = (id: string, position: number): Change => (t) => {
+  for (const n of t.all.filter((x) => x.id === id)) {
+    const sibs = siblingsIn(t, n);
+    sibs.splice(sibs.indexOf(n), 1);
+    sibs.splice(Math.min(position, sibs.length), 0, n);
+  }
+};
+
+const removeStep = (id: string): Change => (t) => {
+  for (const n of t.all.filter((x) => x.id === id)) {
+    const sibs = siblingsIn(t, n);
+    sibs.splice(sibs.indexOf(n), 1);
+  }
+};
+
+/** Adds a step, as Keycloak will (at the end), into the sub-flow with execution id `parentId`, or the top level. */
+const insertStep = (parentId: string | null, provider: string, requirement: string): Change => (t, levels) => {
+  const targets = parentId ? t.all.filter((x) => x.id === parentId).map((x) => x.children) : levels;
+  for (const sibs of targets) {
+    sibs.push({
+      exec: { providerId: provider },
+      id: "(new)",
+      name: provider,
+      subflow: false,
+      provider,
+      requirement,
+      level: 0,
+      index: sibs.length,
+      parent: null,
+      children: [],
+    });
+  }
+};
+
+const both = (...changes: Change[]): Change => (t, levels) => changes.forEach((c) => c(t, levels));
 
 /**
- * Refuses a change that would leave a flow in use unsafe, and one to the
- * flow this definition signs in through without allowSelf. Returns whether
- * the change touches the definition's own sign-in, so the caller tests it.
+ * Refuses a change that would leave a flow in use unsafe, wherever it is
+ * used (directly, or as a sub-flow of a flow in use), checked the way each
+ * use runs it; and one reaching this definition's own sign-in without
+ * allowSelf. Returns whether it reaches the definition's own sign-in, so the
+ * caller tests it. With `reverse`, the change is one already made, to undo.
  */
 async function guard(
   ctx: Ctx,
   client: KeycloakClient,
   flow: ApiObject,
-  before: Node[],
-  after: Node[],
-  opts: { confirm?: string; allowSelf?: boolean; what: string },
-): Promise<boolean> {
-  const usage = await readUsage(client);
-  const flows = await listFlows(client);
-  const uses = usesOf(flow, usage, client.realm);
+  change: Change,
+  opts: { confirm?: string; allowSelf?: boolean; what: string; usage?: Usage; reverse?: boolean },
+): Promise<{ own: boolean }> {
+  const usage = opts.usage ?? await readUsage(client);
   const alias = String(flow.alias);
-  const kind = String(flow.providerId ?? "basic-flow");
-  const a = assess(before, kind);
-  const b = assess(after, kind);
-  const signIn = uses.filter((u) => u.signIn);
-  const clientAuth = uses.filter((u) => u.bindingKey === "clientAuthentication");
-  const where = (list: Use[]) => list.map(useText).join(", ");
-  if (signIn.length && kind !== "client-flow") {
-    if (b.withoutProof && !a.withoutProof && opts.confirm !== alias) {
-      throw new Error(
-        `Refusing to ${opts.what}: flow ${alias} is ${
-          where(signIn)
-        }, and afterwards a user could sign in by naming an account, without a password or any other proof, through: ${
-          b.withoutProof.join(", ")
-        }. Pass confirm: ${JSON.stringify(alias)} if that is really wanted`,
-      );
-    }
-    if (!b.canSignIn && a.canSignIn && opts.confirm !== alias) {
-      throw new Error(
-        `Refusing to ${opts.what}: flow ${alias} is ${
-          where(signIn)
-        }, and afterwards no way through it identifies a user, so nobody could sign in through it. Pass confirm: ${
-          JSON.stringify(alias)
-        } to go ahead`,
-      );
-    }
-    if (!b.canSignIn && !a.canSignIn) {
-      ctx.logger.warning("Flow {alias} already lets nobody sign in: no way through it identifies a user", { alias });
-    }
-    if (b.withoutProof && a.withoutProof) {
-      ctx.logger.warning("Flow {alias} already lets users in without proof, through: {path}", {
-        alias,
-        path: b.withoutProof.join(", "),
-      });
-    }
-  }
-  if (clientAuth.length && !b.canSignIn && a.canSignIn && opts.confirm !== alias) {
+  const confirmed = opts.confirm === alias;
+  const refuse = (why: string) => {
     throw new Error(
-      `Refusing to ${opts.what}: flow ${alias} is ${
-        where(clientAuth)
-      }, and afterwards no client authenticator in it is enabled, so confidential clients and service accounts could no longer get tokens. Pass confirm: ${
-        JSON.stringify(alias)
-      } to go ahead`,
+      `Refusing to ${opts.what}: ${why}. Pass confirm: ${JSON.stringify(alias)} if that is really wanted`,
     );
+  };
+  const reached = reachedFlows(flow, usage);
+  for (const t of reached) {
+    const list = usage.lists.get(String(t.id)) ?? [];
+    const now = buildTree(list);
+    const changed = buildTree(structuredClone(list));
+    const levels = String(t.id) === String(flow.id)
+      ? [changed.top]
+      : changed.all.filter((n) => n.subflow && n.exec.flowId === flow.id).map((n) => n.children);
+    change(changed, levels);
+    const [before, after] = opts.reverse ? [changed.top, now.top] : [now.top, changed.top];
+    const through = String(t.id) === String(flow.id) ? "" : `, through flow ${t.alias}, which uses it as a sub-flow,`;
+    for (const u of usesOf(t, usage, client.realm)) {
+      if (!u.bindingKey || !(SIGN_IN.has(u.bindingKey) || u.bindingKey === "clientAuthentication")) continue;
+      const mode = modeOf(u.bindingKey);
+      const a = assess(before, mode);
+      const b = assess(after, mode);
+      const where = `flow ${alias}${through} is ${useText(u)}`;
+      if (mode === "client") {
+        if (!b.canSignIn && a.canSignIn && !confirmed) {
+          refuse(
+            `${where}, and afterwards public clients and clients with a secret could no longer authenticate (Keycloak runs only the first REQUIRED client authenticator, and they need Client Id and Secret)`,
+          );
+        }
+        continue;
+      }
+      if (b.withoutProof && !a.withoutProof && !confirmed) {
+        refuse(
+          `${where}, and afterwards a user could sign in by naming an account, without a password or any other proof, through: ${
+            b.withoutProof.join(", ")
+          }`,
+        );
+      }
+      if (!b.canSignIn && a.canSignIn && !confirmed) {
+        refuse(
+          `${where}, and afterwards no way through it identifies a user when run as a ${b.checkedAs} flow, so nobody could sign in through it`,
+        );
+      }
+      if (!b.canSignIn && !a.canSignIn) {
+        ctx.logger.warning("Flow {alias} already lets nobody sign in as {use}", { alias: t.alias, use: useText(u) });
+      }
+      if (b.withoutProof && a.withoutProof) {
+        ctx.logger.warning("Flow {alias} already lets users in without proof, through: {path}", {
+          alias: t.alias,
+          path: b.withoutProof.join(", "),
+        });
+      }
+    }
   }
-  const own = ownFlows(ctx, client, usage, flows).find((o) => o.id === String(flow.id));
+  const ids = new Set(reached.map((f) => String(f.id)));
+  const own = ownFlows(ctx, client, usage).find((o) => ids.has(o.id));
   if (own && !opts.allowSelf) {
     throw new Error(
-      `Refusing to ${opts.what}: ${own.why} (flow ${alias}), and the change could lock it out. Pass allowSelf: true to go ahead; the change is then tested by signing in again, and undone if that fails`,
+      `Refusing to ${opts.what}: ${own.why}${
+        own.id === String(flow.id) ? "" : " (it uses this flow as a sub-flow)"
+      }, and the change could lock it out. Pass allowSelf: true to go ahead; the change is then tested by signing in again, and undone if that fails`,
     );
   }
-  return !!own;
+  return { own: !!own };
 }
 
 /** Signs in again with the definition's credentials; on failure undoes the change (with the token still held) and throws. */
@@ -796,6 +999,33 @@ async function proveSelf(ctx: Ctx, undo: () => Promise<void>, what: string) {
       `After the change to ${what}, this definition could no longer sign in (${errorText(err)}), so ${undone}`,
     );
   }
+}
+
+/** Warns about conditions a change leaves without effect. */
+function warnConditions(ctx: Ctx, flowAlias: string, after: Node[]) {
+  const walk = (nodes: Node[]) => {
+    for (const n of nodes) {
+      if (!n.subflow) continue;
+      const conds = n.children.filter((c) => isCondition(c.provider));
+      if (n.requirement === "CONDITIONAL" && !hasCondition(n)) {
+        ctx.logger.warning("Conditional sub-flow {sub} of {flow} has no enabled condition, so it never runs", {
+          sub: n.name,
+          flow: flowAlias,
+        });
+      }
+      if (
+        (n.requirement === "REQUIRED" || n.requirement === "ALTERNATIVE") &&
+        conds.some((c) => c.requirement !== "DISABLED")
+      ) {
+        ctx.logger.warning(
+          "Sub-flow {sub} of {flow} is {req}, so Keycloak ignores its conditions and runs it for everyone; make it CONDITIONAL for them to apply",
+          { sub: n.name, flow: flowAlias, req: n.requirement },
+        );
+      }
+      walk(n.children);
+    }
+  };
+  walk(after);
 }
 
 async function putExec(client: KeycloakClient, flowAlias: string, exec: ApiObject) {
@@ -919,7 +1149,8 @@ async function setStepConfig(
     return { undo: async () => void await client.put(`/authentication/config/${enc(id)}`, existing) };
   }
   if (!Object.keys(config).length) return null;
-  const cfgAlias = alias ?? `${flowAlias} ${n.provider ?? n.name}`;
+  // Config names are unique across the realm, so the default carries the step's id.
+  const cfgAlias = alias ?? `${flowAlias} ${n.provider ?? n.name} ${n.id.slice(-12)}`;
   ctx.logger.info("Adding settings {alias} to step {step}", { alias: cfgAlias, step: n.name });
   const res = await client.post(`/authentication/executions/${enc(n.id)}/config`, { alias: cfgAlias, config });
   const id = createdId(res.headers);
@@ -929,6 +1160,9 @@ async function setStepConfig(
     },
   };
 }
+
+const byPriority = (list: ApiObject[]) =>
+  [...list].sort((a, b) => (Number(a.priority) || 0) - (Number(b.priority) || 0));
 
 async function requiredActions(client: KeycloakClient): Promise<ApiObject[]> {
   const list = await client.get<ApiObject[]>("/authentication/required-actions");
@@ -973,11 +1207,11 @@ async function writeRequiredActions(ctx: Ctx, client: KeycloakClient) {
 /** Sign-in flows in use, with their trees, for checks that look across them. */
 async function signInTrees(client: KeycloakClient): Promise<Array<{ alias: string; all: Node[] }>> {
   const usage = await readUsage(client);
-  const flows = await listFlows(client);
   const out: Array<{ alias: string; all: Node[] }> = [];
-  for (const f of flows) {
-    if (usesOf(f, usage, client.realm).some((u) => u.signIn)) {
-      out.push({ alias: String(f.alias), all: (await readTree(client, String(f.alias))).all });
+  for (const f of usage.flows) {
+    const reached = reachedFlows(f, usage);
+    if (reached.some((t) => usesOf(t, usage, client.realm).some((u) => u.signIn))) {
+      out.push({ alias: String(f.alias), all: buildTree(usage.lists.get(String(f.id)) ?? []).all });
     }
   }
   return out;
@@ -1069,10 +1303,15 @@ export const behavior = {
       arguments: CopyFlowArgs,
       execute: async (args: z.infer<typeof CopyFlowArgs>, ctx: Ctx) => {
         const client = clientFor(ctx);
-        if (await findFlow(client, args.newName)) {
-          ctx.logger.info("Flow {alias} already exists; not copying (delete it first to copy again)", {
+        const have = await findFlow(client, args.newName);
+        if (have) {
+          ctx.logger.info("Flow {alias} already exists; not copying {from} again (delete it first to copy afresh)", {
             alias: args.newName,
+            from: args.flow,
           });
+          if (args.description !== undefined && (have.description ?? "") !== args.description) {
+            await client.put(`${FLOWS}/${enc(String(have.id))}`, flowRep(have, { description: args.description }));
+          }
           return { dataHandles: [await writeFlow(ctx, client, args.newName)] };
         }
         const src = await requireFlow(client, args.flow);
@@ -1091,7 +1330,7 @@ export const behavior = {
         }
         if (args.description !== undefined) {
           const f = await requireFlow(client, args.newName);
-          await client.put(`${FLOWS}/${enc(String(f.id))}`, { ...f, description: args.description });
+          await client.put(`${FLOWS}/${enc(String(f.id))}`, flowRep(f, { description: args.description }));
         }
         return { dataHandles: [await writeFlow(ctx, client, args.newName)] };
       },
@@ -1104,13 +1343,15 @@ export const behavior = {
         const providerId = args.kind === "client" ? "client-flow" : "basic-flow";
         const existing = await findFlow(client, args.alias);
         if (existing) {
-          ctx.logger.info("Flow {alias} already exists; not creating it", { alias: args.alias });
           if (existing.providerId !== providerId) {
-            ctx.logger.warning("Existing flow {alias} is a {have}, not a {want}", {
-              alias: args.alias,
-              have: existing.providerId,
-              want: providerId,
-            });
+            throw new Error(`flow ${args.alias} already exists as a ${existing.providerId}, not a ${providerId}`);
+          }
+          ctx.logger.info("Flow {alias} already exists; not creating it", { alias: args.alias });
+          if (args.description !== undefined && (existing.description ?? "") !== args.description) {
+            await client.put(
+              `${FLOWS}/${enc(String(existing.id))}`,
+              flowRep(existing, { description: args.description }),
+            );
           }
           return { dataHandles: [await writeFlow(ctx, client, args.alias)] };
         }
@@ -1147,10 +1388,11 @@ export const behavior = {
             throw new Error(`a flow named ${args.newName} already exists in realm ${client.realm}`);
           }
         }
-        const rep = { ...f, alias: args.newName ?? f.alias, description: args.description ?? f.description ?? "" };
-        delete (rep as ApiObject).authenticationExecutions;
         ctx.logger.info("Updating flow {alias}", { alias: f.alias });
-        await client.put(`${FLOWS}/${enc(String(f.id))}`, rep);
+        await client.put(
+          `${FLOWS}/${enc(String(f.id))}`,
+          flowRep(f, { alias: args.newName ?? f.alias, description: args.description ?? f.description ?? "" }),
+        );
         return { dataHandles: [await writeFlow(ctx, client, String(f.id))] };
       },
     },
@@ -1167,7 +1409,7 @@ export const behavior = {
           throw new Error(
             `flow ${alias} is in use, as ${
               uses.map(useText).join(", ")
-            }; bind another flow there first (bind_flow, or update_idp for identity providers)`,
+            }; bind another flow there first (bind_flow; update_idp for identity providers; remove_step for a flow using it as a sub-flow)`,
           );
         }
         requireConfirm(args.confirm, alias, "flow");
@@ -1206,6 +1448,7 @@ export const behavior = {
           throw new Error(`sub-flow ${args.subflow} is already elsewhere in flow ${alias}; aliases are unique`);
         }
         let added = false;
+        let ownAdd = false;
         if (existing) {
           ctx.logger.info("{target} already has {step}; changing it instead of adding another", {
             target,
@@ -1234,6 +1477,15 @@ export const behavior = {
               const props = await propertiesOf(client, `/authentication/config-description/${enc(args.provider)}`);
               if (!props.length) throw new Error(`${args.provider} has no settings; leave config out`);
               checkConfig(ctx, props, args.config, `step ${args.provider}`);
+            }
+            // Keycloak adds a step whose only choice is REQUIRED already turned on: check that first.
+            const initial = REQUIRED_ONLY.has(args.provider) ? "REQUIRED" : "DISABLED";
+            if (initial !== "DISABLED") {
+              ownAdd = (await guard(ctx, client, f, insertStep(parent?.id ?? null, args.provider, initial), {
+                confirm: args.confirm,
+                allowSelf: args.allowSelf,
+                what: `add ${args.provider} to ${target} (Keycloak adds it REQUIRED)`,
+              })).own;
             }
             ctx.logger.info("Adding step {provider} to {target}", { provider: args.provider, target });
             await client.post(`${execsPath(target)}/execution`, { provider: args.provider });
@@ -1265,6 +1517,39 @@ export const behavior = {
           );
           if (!existing) throw new Error(`Keycloak accepted the new step, but it is not in ${target}`);
         }
+        const takeOut = async () => {
+          try {
+            await client.delete(`/authentication/executions/${enc(existing!.id)}`);
+            ctx.logger.info("Took the new step {step} out again", { step: existing!.name });
+          } catch (e) {
+            ctx.logger.warning("Could not take the new step {step} out again: {err}", {
+              step: existing!.name,
+              err: errorText(e),
+            });
+          }
+        };
+        if (added && args.provider && existing.requirement !== "DISABLED" && !REQUIRED_ONLY.has(args.provider)) {
+          // Keycloak turned on a step that was not expected to be: check it now, and take it out if refused.
+          try {
+            ownAdd = (await guard(ctx, client, f, removeStep(existing.id), {
+              confirm: args.confirm,
+              allowSelf: args.allowSelf,
+              what: `add ${args.provider} to ${target} (Keycloak added it ${existing.requirement})`,
+              reverse: true,
+            })).own || ownAdd;
+          } catch (err) {
+            await takeOut();
+            throw err;
+          }
+        }
+        if (added && ownAdd) {
+          const id = existing.id;
+          await proveSelf(
+            ctx,
+            () => client.delete(`/authentication/executions/${enc(id)}`).then(() => {}),
+            `flow ${alias}`,
+          );
+        }
         try {
           await changeStep(ctx, client, f, existing.id, {
             requirement: args.requirement,
@@ -1277,17 +1562,7 @@ export const behavior = {
           });
         } catch (err) {
           // A step this run added, then could not set up, is taken out again rather than left behind.
-          if (added) {
-            try {
-              await client.delete(`/authentication/executions/${enc(existing.id)}`);
-              ctx.logger.info("Took the new step {step} out again", { step: existing.name });
-            } catch (e) {
-              ctx.logger.warning("Could not take the new step {step} out again: {err}", {
-                step: existing.name,
-                err: errorText(e),
-              });
-            }
-          }
+          if (added) await takeOut();
           throw err;
         }
         return { dataHandles: [await writeFlow(ctx, client, alias)] };
@@ -1338,26 +1613,40 @@ export const behavior = {
             } to go ahead`,
           );
         }
-        const after = simulate(rawList(t), (all) => {
-          const x = all.find((y) => y.id === n.id)!;
-          const sibs = x.parent ? x.parent.children : null;
-          if (sibs) sibs.splice(sibs.indexOf(x), 1);
-          else x.requirement = "DISABLED"; // top-level removal: same effect on the outcome as disabling
-        });
-        const own = await guard(ctx, client, f, t.top, after, {
+        const { own } = await guard(ctx, client, f, removeStep(n.id), {
           confirm: args.confirm === n.name ? undefined : args.confirm,
           allowSelf: args.allowSelf,
           what: `remove ${pathOf(n)} from flow ${alias}`,
         });
-        ctx.logger.info("Removing {path} from flow {alias}", { path: pathOf(n), alias });
-        await client.delete(`/authentication/executions/${enc(n.id)}`);
-        if (own) {
-          await proveSelf(
-            ctx,
-            () => Promise.reject(new Error("a removed step cannot be put back automatically")),
-            `flow ${alias}`,
+        if (
+          isCondition(n.provider) && n.parent?.requirement === "CONDITIONAL" &&
+          !n.parent.children.some((c) => c.id !== n.id && isCondition(c.provider) && c.requirement !== "DISABLED")
+        ) {
+          ctx.logger.warning(
+            "Conditional sub-flow {sub} of {flow} is left with no enabled condition, so it never runs",
+            {
+              sub: n.parent.name,
+              flow: alias,
+            },
           );
         }
+        if (own && n.requirement !== "DISABLED") {
+          // A removed step cannot be put back as it was, so on the definition's own flow it is turned off and
+          // tested first.
+          const choices = Array.isArray(n.exec.requirementChoices) ? n.exec.requirementChoices.map(String) : [];
+          if (!choices.includes("DISABLED")) {
+            throw new Error(
+              `Refusing to remove ${
+                pathOf(n)
+              } from flow ${alias}: this definition signs in through the flow, and the step cannot be turned off first to test the change. Bind another flow, or remove it in the admin console`,
+            );
+          }
+          ctx.logger.info("Turning {path} off first, to test signing in without it", { path: pathOf(n) });
+          await putExec(client, alias, { ...n.exec, requirement: "DISABLED" });
+          await proveSelf(ctx, () => putExec(client, alias, n.exec), `flow ${alias}`);
+        }
+        ctx.logger.info("Removing {path} from flow {alias}", { path: pathOf(n), alias });
+        await client.delete(`/authentication/executions/${enc(n.id)}`);
         return { dataHandles: [await writeFlow(ctx, client, alias)] };
       },
     },
@@ -1433,36 +1722,37 @@ export const behavior = {
           };
         }
         if (!target) throw new Error(`no flow to bind as ${label}`);
-        // Check the flow that will be in effect, against the one there now.
-        const after = (await readTree(client, String(target.alias))).top;
-        const before = current ? (await readTree(client, String(current.alias))).top : [];
-        const kind = String(target.providerId ?? "basic-flow");
-        const a = current ? assess(before, kind) : { canSignIn: true, withoutProof: null };
-        const n = assess(after, kind);
+        // Check the flow that will be in effect, against the one there now, as this binding runs it.
+        const mode = modeOf(b);
+        const treeOf = (f: ApiObject) => buildTree(usage.lists.get(String(f.id)) ?? []).top;
+        const a = current
+          ? assess(treeOf(current), mode)
+          : { checkedAs: MODE_LABEL[mode], canSignIn: true, withoutProof: null };
+        const n = assess(treeOf(target), mode);
         const alias = String(target.alias);
         if (SIGN_IN.has(b) && n.withoutProof && !a.withoutProof && args.confirm !== alias) {
           throw new Error(
-            `Refusing to make ${alias} ${label}: it lets a user sign in by naming an account, without a password or any other proof, through: ${
+            `Refusing to make ${alias} ${label}: run as a ${n.checkedAs} flow, it lets a user sign in by naming an account, without a password or any other proof, through: ${
               n.withoutProof.join(", ")
             }. Pass confirm: ${JSON.stringify(alias)} if that is really wanted`,
           );
         }
         if ((SIGN_IN.has(b) || b === "clientAuthentication") && !n.canSignIn && args.confirm !== alias) {
           throw new Error(
-            `Refusing to make ${alias} ${label}: no way through it identifies ${
-              b === "clientAuthentication" ? "a client" : "a user"
-            }, so nobody could sign in through it. Pass confirm: ${JSON.stringify(alias)} to go ahead`,
+            `Refusing to make ${alias} ${label}: ${
+              b === "clientAuthentication"
+                ? "public clients and clients with a secret could not authenticate through it (Keycloak runs only the first REQUIRED client authenticator, and they need Client Id and Secret)"
+                : `run as a ${n.checkedAs} flow, no way through it identifies a user, so nobody could sign in through it`
+            }. Pass confirm: ${JSON.stringify(alias)} to go ahead`,
           );
         }
-        // The definition's own sign-in: the realm's client authentication or direct grant flow, or its client's override.
+        // The definition's own sign-in: its client is authenticated through the realm's client authentication
+        // flow on every grant; a password sign-in also uses its client's direct grant override, or the realm's.
+        const myClient = ctx.globalArgs.clientId ?? "admin-cli";
+        const myOverride = usage.clients.some((c) => c.clientId === myClient && c.overrides.direct_grant);
         const self = client.realm === client.authRealm && (
-          ctx.globalArgs.username
-            ? b === "directGrant" &&
-              (!args.client || args.client === (ctx.globalArgs.clientId ?? "admin-cli")) &&
-              (args.client || !usage.clients.some((c) =>
-                c.clientId === (ctx.globalArgs.clientId ?? "admin-cli") && c.overrides.direct_grant
-              ))
-            : b === "clientAuthentication"
+          b === "clientAuthentication" ||
+          (!!ctx.globalArgs.username && b === "directGrant" && (args.client ? args.client === myClient : !myOverride))
         );
         if (self && !args.allowSelf) {
           throw new Error(
@@ -1574,12 +1864,20 @@ export const behavior = {
           }
         }
         if (args.position !== undefined) {
-          const ordered = (await requiredActions(client)).filter((a) => str(a.alias));
+          // Keycloak moves an action by swapping it with its neighbour, whichever that is, so count every action.
+          const ordered = byPriority(await requiredActions(client));
           const me = ordered.find((a) => a.alias === alias)!;
+          const target = Math.min(args.position, ordered.length - 1);
           const moved = await moveTo(ordered, me, args.position, async (d) => {
             await client.post(`${path}/${d}-priority`);
           });
-          if (moved) ctx.logger.info("Moved required action {alias} to position {pos}", { alias, pos: args.position });
+          if (moved) {
+            const at = byPriority(await requiredActions(client)).findIndex((a) => a.alias === alias);
+            if (at !== target) {
+              throw new Error(`Keycloak left required action ${alias} at position ${at}, not ${target}`);
+            }
+            ctx.logger.info("Moved required action {alias} to position {pos}", { alias, pos: target });
+          }
         }
         return { dataHandles: [await writeRequiredActions(ctx, client)] };
       },
@@ -1661,61 +1959,88 @@ async function changeStep(
     // Keycloak stores a requirement the step does not support, which then behaves unpredictably.
     throw new Error(`step ${pathOf(n)} accepts ${choices.join(", ")}, not ${req}`);
   }
+  const sibs = siblingsIn(t, n);
+  const from = sibs.indexOf(n);
+  const to = opts.position === undefined ? from : Math.min(opts.position, sibs.length - 1);
   const changesReq = req !== undefined && req !== n.requirement;
   const changesConfig = opts.config !== undefined || opts.removeConfig.length > 0;
-  const changesPos = opts.position !== undefined &&
-    (n.parent ? n.parent.children : t.top).indexOf(n) !==
-      Math.min(opts.position, (n.parent ? n.parent.children : t.top).length - 1);
+  const changesPos = to !== from;
+  if (changesPos && f.builtIn === true) {
+    throw new Error(`flow ${alias} is built in, so Keycloak does not let its steps move; copy it with copy_flow first`);
+  }
   if (changesConfig) await validateStepConfig(ctx, client, alias, n, opts.config ?? {});
   if (!changesReq && !changesConfig && !changesPos) {
     if (req !== undefined || opts.position !== undefined) {
       ctx.logger.info("Step {step} is already {req} at position {pos}", {
         step: pathOf(n),
         req: n.requirement,
-        pos: n.index,
+        pos: from,
       });
     }
     return;
   }
-  const after = changesReq
-    ? simulate(rawList(t), (all) => {
-      all.find((y) => y.id === n.id)!.requirement = req!;
-    })
-    : t.top;
-  const own = await guard(ctx, client, f, t.top, after, {
+  const changes: Change[] = [];
+  if (changesReq) changes.push(setRequirement(n.id, req!));
+  if (changesPos) changes.push(moveStep(n.id, to));
+  const { own } = await guard(ctx, client, f, both(...changes), {
     confirm: opts.confirm,
     allowSelf: opts.allowSelf,
-    what: changesReq ? `make ${pathOf(n)} ${req}` : `change ${pathOf(n)}`,
+    what: [changesReq ? `make ${pathOf(n)} ${req}` : "", changesPos ? `move ${pathOf(n)} to position ${to}` : ""]
+      .filter(Boolean).join(" and ") || `change the settings of ${pathOf(n)}`,
   });
+  if (changesReq || changesPos) {
+    const after = buildTree(structuredClone(t.all.map((x) => x.exec)));
+    both(...changes)(after, [after.top]);
+    warnConditions(
+      ctx,
+      alias,
+      after.top.filter((x) => after.all.some((y) => y.id === n.id && (y === x || isUnder(y, x)))),
+    );
+    const factors = n.children.filter((c) => c.requirement !== "DISABLED" && !isCondition(c.provider));
+    if (
+      changesReq && req === "REQUIRED" && n.subflow && factors.length &&
+      factors.every((c) => SECOND.has(c.provider ?? "") && c.requirement === "ALTERNATIVE")
+    ) {
+      ctx.logger.warning(
+        "Sub-flow {sub} is now REQUIRED, but its {steps} are ALTERNATIVE, which offers no set-up: users who have not set one up cannot sign in. Make one of them REQUIRED to have them set it up at sign-in",
+        { sub: n.name, steps: factors.map((c) => c.name).join(", ") },
+      );
+    }
+    if (
+      changesReq && req === "REQUIRED" &&
+      sibs.some((x) => x.id !== n.id && x.requirement === "ALTERNATIVE")
+    ) {
+      ctx.logger.warning(
+        "{parent} now has REQUIRED and ALTERNATIVE steps side by side; Keycloak ignores the ALTERNATIVE ones",
+        { parent: n.parent?.name ?? alias },
+      );
+    }
+  }
   const undo: Array<() => Promise<void>> = [];
+  const moveBy = async (id: string, target: number) => {
+    const fresh = await readTree(client, alias);
+    const me = fresh.all.find((x) => x.id === id)!;
+    await moveTo(siblingsIn(fresh, me), me, target, async (d) => {
+      await client.post(`/authentication/executions/${enc(id)}/${d}-priority`);
+    });
+    const check = await readTree(client, alias);
+    const at = siblingsIn(check, check.all.find((x) => x.id === id)!).findIndex((x) => x.id === id);
+    if (at !== target) throw new Error(`Keycloak left ${pathOf(me)} at position ${at}, not ${target}`);
+  };
   try {
     if (changesReq) {
       ctx.logger.info("Making {step} {req} (was {old})", { step: pathOf(n), req, old: n.requirement });
       await putExec(client, alias, { ...n.exec, requirement: req });
       undo.push(() => putExec(client, alias, n.exec));
-      if (
-        req === "REQUIRED" &&
-        (n.parent ? n.parent.children : t.top).some((s) => s.id !== n.id && s.requirement === "ALTERNATIVE")
-      ) {
-        ctx.logger.warning(
-          "{parent} now has REQUIRED and ALTERNATIVE steps side by side; Keycloak ignores the ALTERNATIVE ones",
-          { parent: n.parent?.name ?? alias },
-        );
-      }
     }
     if (changesConfig) {
       const c = await setStepConfig(ctx, client, alias, n, opts.config ?? {}, opts.removeConfig, opts.configAlias);
       if (c) undo.push(c.undo);
     }
     if (changesPos) {
-      const fresh = await readTree(client, alias);
-      const me = fresh.all.find((x) => x.id === n.id)!;
-      const sibs = me.parent ? me.parent.children : fresh.top;
-      const from = sibs.indexOf(me);
-      ctx.logger.info("Moving {step} from position {from} to {to}", { step: pathOf(n), from, to: opts.position });
-      await moveTo(sibs, me, opts.position!, async (d) => {
-        await client.post(`/authentication/executions/${enc(n.id)}/${d}-priority`);
-      });
+      ctx.logger.info("Moving {step} from position {from} to {to}", { step: pathOf(n), from, to });
+      undo.push(() => moveBy(n.id, from));
+      await moveBy(n.id, to);
     }
   } catch (err) {
     if (err instanceof KeycloakApiError && undo.length) {
@@ -1728,4 +2053,10 @@ async function changeStep(
       for (const u of undo.reverse()) await u();
     }, `flow ${alias}`);
   }
+}
+
+/** True when `n` is somewhere inside `ancestor`. */
+function isUnder(n: Node, ancestor: Node): boolean {
+  for (let p = n.parent; p; p = p.parent) if (p === ancestor) return true;
+  return false;
 }

@@ -86,7 +86,7 @@ Deno.test("get_flow records the step tree, settings and a safe assessment", asyn
     clientSecret: "[redacted]",
     defaultProvider: "corp",
   });
-  assertEquals(rec.data.assessment, { canSignIn: true, withoutProof: null });
+  assertEquals(rec.data.assessment, { checkedAs: "browser", canSignIn: true, withoutProof: null });
   assertEquals((rec.data.usedBy as unknown[]).length, 1);
 });
 
@@ -188,12 +188,12 @@ Deno.test("set_step settings: checked before anything is written, merged, alias 
     config: { defaultProvider: "corp" },
   });
   const x = auth.exec("b2", "Identity Provider Redirector");
-  assertEquals(auth.configs.get(x.config!)!.alias, "b2 identity-provider-redirector");
+  assertEquals(auth.configs.get(x.config!)!.alias, `b2 identity-provider-redirector ${x.id.slice(-12)}`);
   const t = await run(auth, "set_step", { flow: "b2", step: "Identity Provider Redirector", config: { other: "1" } });
   assertStringIncludes(logText(t), "does not declare settings");
   assertEquals(auth.configs.get(x.config!), {
     id: x.config,
-    alias: "b2 identity-provider-redirector",
+    alias: `b2 identity-provider-redirector ${x.id.slice(-12)}`,
     config: { defaultProvider: "corp", other: "1" },
   });
   await run(auth, "set_step", { flow: "b2", step: "Identity Provider Redirector", removeConfig: ["other"] });
@@ -315,20 +315,39 @@ Deno.test("bind_flow sets and removes a client's override without pinning it to 
   );
 });
 
-Deno.test("changing this definition's own sign-in flow needs allowSelf, and is undone when it locks it out", async () => {
+Deno.test("the client authentication flow keeps Client Id and Secret the one Keycloak runs", async () => {
   const { auth } = setup();
   await fails(
     auth,
     "set_step",
     { flow: "clients", step: "client-secret", requirement: "DISABLED" },
-    "this definition's client authenticates through it",
+    "could no longer authenticate",
+  );
+  // Keycloak runs only the first REQUIRED client authenticator.
+  await fails(
+    auth,
+    "set_step",
+    { flow: "clients", step: "client-jwt", requirement: "REQUIRED" },
+    "only the first REQUIRED",
+  );
+  await run(auth, "set_step", { flow: "clients", step: "client-secret", requirement: "REQUIRED" });
+  await run(auth, "set_step", { flow: "clients", step: "client-jwt", requirement: "REQUIRED" });
+});
+
+Deno.test("changing this definition's own sign-in flow needs allowSelf, and is undone when it locks it out", async () => {
+  const { auth } = setup();
+  await fails(
+    auth,
+    "set_step",
+    { flow: "clients", step: "client-jwt", requirement: "DISABLED" },
+    "client swamp is authenticated through it",
     selfArgs,
   );
   await fails(
     auth,
     "set_step",
-    { flow: "clients", step: "client-secret", requirement: "DISABLED", allowSelf: true },
-    "could no longer sign in",
+    { flow: "clients", step: "client-secret", requirement: "DISABLED", confirm: "clients", allowSelf: true },
+    "it was undone",
     selfArgs,
   );
   assertEquals(auth.exec("clients", "Client Id and Secret").requirement, "ALTERNATIVE");
@@ -344,6 +363,51 @@ Deno.test("changing this definition's own sign-in flow needs allowSelf, and is u
   await run(auth, "set_step", { flow: "clients", step: "client-jwt", requirement: "ALTERNATIVE" });
 });
 
+Deno.test("a move on the definition's own flow is undone when it locks it out", async () => {
+  const { auth } = setup();
+  const f = auth.addFlow("my clients", "client-flow");
+  auth.addExec(f, "client-secret", "REQUIRED");
+  auth.addExec(f, "client-jwt", "REQUIRED");
+  await run(auth, "bind_flow", { binding: "clientAuthentication", flow: "my clients", allowSelf: true }, selfArgs);
+  await fails(
+    auth,
+    "set_step",
+    { flow: "my clients", step: "client-jwt", position: 0, confirm: "my clients", allowSelf: true },
+    "it was undone",
+    selfArgs,
+  );
+  const order = auth.execs.filter((e) => e.parentFlow === f.id).sort((a, b) => a.priority - b.priority).map((e) =>
+    e.provider
+  );
+  assertEquals(order, ["client-secret", "client-jwt"]);
+});
+
+Deno.test("a password-grant definition's own flows include the client authentication flow", async () => {
+  const { auth } = setup();
+  const pw = {
+    ...globalArgs,
+    authRealm: "demo",
+    clientId: "admin-cli",
+    clientSecret: undefined,
+    username: "admin",
+    password: "pw",
+  };
+  await fails(
+    auth,
+    "set_step",
+    { flow: "clients", step: "client-jwt", requirement: "DISABLED" },
+    "client admin-cli is authenticated through it",
+    pw,
+  );
+  await fails(
+    auth,
+    "set_step",
+    { flow: "direct grant", step: "Password", requirement: "DISABLED", confirm: "direct grant" },
+    "signs in with a password through it",
+    pw,
+  );
+});
+
 Deno.test("bind_flow of the client authentication flow this definition uses is tested and undone", async () => {
   const { server, auth } = setup();
   const f = auth.addFlow("no secrets", "client-flow");
@@ -352,17 +416,143 @@ Deno.test("bind_flow of the client authentication flow this definition uses is t
     auth,
     "bind_flow",
     { binding: "clientAuthentication", flow: "no secrets" },
+    "need Client Id and Secret",
+    selfArgs,
+  );
+  await fails(
+    auth,
+    "bind_flow",
+    { binding: "clientAuthentication", flow: "no secrets", confirm: "no secrets" },
     "signs in through it",
     selfArgs,
   );
   await fails(
     auth,
     "bind_flow",
-    { binding: "clientAuthentication", flow: "no secrets", allowSelf: true },
+    { binding: "clientAuthentication", flow: "no secrets", confirm: "no secrets", allowSelf: true },
     "it was undone",
     selfArgs,
   );
   assertEquals(server.realm.clientAuthenticationFlow, "clients");
+});
+
+Deno.test("add_step checks a step Keycloak adds already REQUIRED before adding it", async () => {
+  const { server, auth } = setup();
+  await run(auth, "copy_flow", { flow: "browser", newName: "b2" });
+  const c = server.addClient("app");
+  await run(auth, "bind_flow", { binding: "browser", flow: "b2", client: "app" });
+  const f = auth.flowByAlias("b2")!;
+  await fails(auth, "add_step", { flow: "b2", provider: "auth-username-form" }, "Keycloak adds it REQUIRED");
+  assert(!auth.execs.some((e) => e.parentFlow === f.id && e.provider === "auth-username-form"));
+  assert(!server.writes().some((w) => w.endsWith("/executions/execution")));
+  assert(c.authenticationFlowBindingOverrides);
+});
+
+Deno.test("in a browser flow, a required OTP step is no proof: a user without OTP sets it up on the spot", async () => {
+  const { auth } = setup();
+  const f = auth.addFlow("id otp");
+  auth.addExec(f, "auth-username-form", "REQUIRED");
+  auth.addExec(f, "auth-otp-form", "REQUIRED");
+  await fails(auth, "bind_flow", { binding: "browser", flow: "id otp" }, "through: Username Form");
+  // As an alternative it offers no set-up, so for a user without OTP it fails rather than letting them in.
+  const g = auth.addFlow("id otp alt");
+  auth.addExec(g, "auth-username-form", "REQUIRED");
+  const second = auth.addSubflow(g, "second", "REQUIRED");
+  auth.addExec(second, "auth-otp-form", "ALTERNATIVE");
+  const rec = written(await run(auth, "bind_flow", { binding: "browser", flow: "id otp alt" })).at(-1)!;
+  assertEquals((rec.data.assessment as { withoutProof: unknown }).withoutProof, null);
+});
+
+Deno.test("a flow is checked the way its binding runs it", async () => {
+  const { auth } = setup();
+  await run(auth, "copy_flow", { flow: "browser", newName: "b2" });
+  await fails(
+    auth,
+    "bind_flow",
+    { binding: "directGrant", flow: "b2" },
+    "run as a direct grant flow, no way through it identifies a user",
+  );
+});
+
+Deno.test("moves are checked like any other change", async () => {
+  const { server, auth } = setup();
+  await boundCopy(auth, server);
+  await fails(auth, "set_step", { flow: "dg", step: "Password", position: 0 }, "nobody could sign in");
+  await fails(auth, "set_step", { flow: "browser", step: "Cookie", position: 2 }, "built in");
+});
+
+Deno.test("a flow used as a sub-flow of a flow in use is checked through it, and cannot be deleted", async () => {
+  const { server, auth } = setup();
+  const inner = auth.addFlow("inner");
+  auth.addExec(inner, "auth-username-form", "REQUIRED");
+  auth.addExec(inner, "auth-password-form", "REQUIRED");
+  const outer = auth.addFlow("outer");
+  auth.addRef(outer, inner, "REQUIRED");
+  server.realm.browserFlow = "outer";
+  const rec = written(await run(auth, "get_flow", { flow: "inner" }))[0];
+  assertEquals(rec.data.usedBy, [{ kind: "flow", name: "outer", binding: "sub-flow" }]);
+  await fails(
+    auth,
+    "set_step",
+    { flow: "inner", step: "Password Form", requirement: "DISABLED" },
+    "through flow outer, which uses it as a sub-flow",
+  );
+  await fails(auth, "delete_flow", { flow: "inner", confirm: "inner" }, "a sub-flow of flow outer");
+});
+
+Deno.test("a conditional sub-flow left with no enabled condition is reported as never running", async () => {
+  const { auth } = setup();
+  await run(auth, "copy_flow", { flow: "browser", newName: "b2" });
+  const t = await run(auth, "set_step", { flow: "b2", step: "conditional-user-configured", requirement: "DISABLED" });
+  assertStringIncludes(logText(t), "has no enabled condition, so it never runs");
+  await run(auth, "copy_flow", { flow: "browser", newName: "b3" });
+  const t2 = await run(auth, "set_step", { flow: "b3", step: "b3 Browser - Conditional OTP", requirement: "REQUIRED" });
+  assertStringIncludes(logText(t2), "ignores its conditions");
+  await run(auth, "copy_flow", { flow: "browser", newName: "b4" });
+  await run(auth, "set_step", { flow: "b4", step: "OTP Form", requirement: "ALTERNATIVE" });
+  const t3 = await run(auth, "set_step", { flow: "b4", step: "b4 Browser - Conditional OTP", requirement: "REQUIRED" });
+  assertStringIncludes(logText(t3), "which offers no set-up");
+});
+
+Deno.test("create_flow refuses an existing flow of the other kind; settings names do not collide", async () => {
+  const { auth } = setup();
+  await fails(auth, "create_flow", { alias: "browser", kind: "client" }, "already exists as a basic-flow");
+  const f = auth.addFlow("two");
+  const a = auth.addSubflow(f, "a", "ALTERNATIVE");
+  const b = auth.addSubflow(f, "b", "ALTERNATIVE");
+  auth.addExec(a, "conditional-user-role", "REQUIRED");
+  auth.addExec(b, "conditional-user-role", "REQUIRED");
+  await run(auth, "set_step", {
+    flow: "two",
+    step: "conditional-user-role",
+    parent: "a",
+    config: { condUserRole: "x" },
+  });
+  await run(auth, "set_step", {
+    flow: "two",
+    step: "conditional-user-role",
+    parent: "b",
+    config: { condUserRole: "y" },
+  });
+  assertEquals(auth.configs.size, 2);
+});
+
+Deno.test("remove_step on the definition's own flow turns the step off and tests first", async () => {
+  const { auth } = setup();
+  const f = auth.addFlow("my clients", "client-flow");
+  auth.addExec(f, "client-secret", "ALTERNATIVE");
+  auth.addExec(f, "client-jwt", "ALTERNATIVE");
+  await run(auth, "bind_flow", { binding: "clientAuthentication", flow: "my clients", allowSelf: true }, selfArgs);
+  await fails(
+    auth,
+    "remove_step",
+    { flow: "my clients", step: "client-secret", confirm: "my clients", allowSelf: true },
+    "it was undone",
+    selfArgs,
+  );
+  assertEquals(auth.exec("my clients", "Client Id and Secret").requirement, "ALTERNATIVE");
+  await run(auth, "remove_step", { flow: "my clients", step: "client-jwt", allowSelf: true }, selfArgs);
+  assert(!auth.execs.some((e) => e.parentFlow === f.id && e.provider === "client-jwt"));
 });
 
 Deno.test("delete_flow refuses built-in flows and flows in use, and needs confirm", async () => {

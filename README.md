@@ -325,9 +325,12 @@ swamp behavior create @dodgy-cloud/keycloak/authentication sso-acme-auth \
   --global-arg clientId=swamp --global-arg 'clientSecret=${{ vault.get(default, KEYCLOAK_CLIENT_SECRET) }}'
 
 # Require OTP for everyone: copy the built-in browser flow, change the copy, bind it.
+# The OTP Form must be REQUIRED too: as an ALTERNATIVE it offers no set-up to users without OTP.
 swamp behavior run sso-acme-auth copy_flow --input flow=browser --input 'newName=browser with otp'
 swamp behavior run sso-acme-auth set_step --input 'flow=browser with otp' \
   --input 'step=browser with otp Browser - Conditional 2FA' --input requirement=REQUIRED
+swamp behavior run sso-acme-auth set_step --input 'flow=browser with otp' \
+  --input 'step=OTP Form' --input requirement=REQUIRED
 swamp behavior run sso-acme-auth bind_flow --input binding=browser --input 'flow=browser with otp'
 
 # Send users of one app straight to the corporate identity provider.
@@ -360,19 +363,33 @@ flow, pass `parent` (the sub-flow's alias, `""` for the top level) or the id.
 Notes:
 
 - **Every change to a flow in use is checked.** Keycloak accepts flows that sign people in without a password: with the
-  Password step of a direct grant flow disabled, it issues tokens for any password. Before changing a step, or binding a
-  flow, the type works out every way through the flow (required steps in order, conditional sub-flows run or skipped,
-  one alternative) and refuses a change that leaves a browser, direct grant, reset credentials or docker flow in use
-  letting a user in by naming an account alone, or letting nobody in, unless `confirm` names the flow. A client
-  authentication flow left with no client authenticator is refused the same way. `get_flow` records the result as
-  `assessment`. Steps it does not know (custom authenticators) count as proof, so it flags only what it knows to be
-  unsafe.
-- When a level of a flow has a REQUIRED or CONDITIONAL step, Keycloak skips its ALTERNATIVE steps. A conditional
-  sub-flow added to the top of the browser flow therefore turns off the cookie, the identity provider redirector and the
-  login form; the check catches this, and `set_step` warns when REQUIRED and ALTERNATIVE steps end up side by side.
-- Changing the flow this definition itself signs in through (the client authentication flow, or with `username` the
-  direct grant flow, in the realm it signs in to) is refused unless `allowSelf: true`. With it, the definition signs in
-  again after the change, and undoes the change with the token it still holds if that fails.
+  Password step of a direct grant flow disabled, it issues tokens for any password. Before adding, changing, moving or
+  removing a step, or binding a flow, the type works out every way through each flow the change reaches (the flow
+  itself, and any flow using it as a sub-flow) as each of its uses runs it, and refuses a change that leaves a browser,
+  direct grant, reset credentials or docker flow in use letting a user in by naming an account alone, or letting nobody
+  in, unless `confirm` names the flow. `get_flow` records the result as `assessment`. The rules it follows, each seen
+  on Keycloak 26.4:
+  - REQUIRED and CONDITIONAL steps run in order, and when a level has any, its ALTERNATIVE steps are skipped: a
+    conditional sub-flow added to the top of the browser flow turns off the cookie, the identity provider redirector
+    and the login form. Otherwise one alternative is enough.
+  - A conditional sub-flow runs only when its conditions hold, and never when none is enabled. A REQUIRED or
+    ALTERNATIVE sub-flow ignores its conditions and runs for everyone. Both are warned about.
+  - A second factor (OTP, WebAuthn, recovery codes) is no proof on its own in a browser flow: a REQUIRED one lets a
+    user who has not set it up register a device on the spot, so a username form followed by an OTP form lets anyone
+    in. An ALTERNATIVE one offers no set-up, which locks out users without it (warned about).
+  - Browser steps fail in direct grant flows and direct grant steps in browser flows, so binding a flow where its
+    steps cannot run is refused.
+  - For client authentication, Keycloak runs only the first REQUIRED client authenticator, or else the alternatives,
+    and public clients and clients with a secret need "Client Id and Secret": a change that stops it running is
+    refused, since it would stop every such client, the admin console included.
+  - Steps it does not know (custom authenticators) count as proof, so it flags only what it knows to be unsafe.
+    Identity providers' first and post broker login flows are not checked; `get_flow` warns about `idp-auto-link`,
+    which links a login through a provider to the local account with the same email without that account's password.
+- Changing a flow this definition itself signs in through, in the realm it signs in to, is refused unless
+  `allowSelf: true`: the client authentication flow (Keycloak checks the client on every grant, password grants
+  included) and, with `username`, the direct grant flow. With it, the definition signs in again after the change, and
+  undoes the change with the token it still holds if that fails. `remove_step` turns the step off and tests that
+  before removing it; a step that cannot be turned off is not removed from such a flow.
 - Keycloak resets fields left out of an update: a step without its priority moves to the top, a step's settings lose
   their name, and a required action loses its alias and name, after which the admin API cannot read, change or delete
   it. Every update here sends the whole object back. `list_required_actions` warns about actions already broken this way
@@ -380,12 +397,13 @@ Notes:
 - Keycloak also stores a requirement a step does not offer, a flow of the wrong kind in a binding, and settings on a
   step that has none; these are refused up front, and settings are checked against the provider's declared types before
   anything is written. Secret settings (such as a reCAPTCHA secret) are refused: set them in the admin console.
-- Built-in flows cannot be deleted, renamed, or have steps added or removed; their requirements and settings can be
-  changed, but copying them first is safer. `add_step` adds steps DISABLED unless `requirement` is given; a step it adds
-  and then cannot set up is removed again.
-- A flow in use cannot be deleted; `delete_flow` names its users. Identity providers' first and post broker login flows
-  are set with `update_idp` of the identity-providers type. `patch_realm` refuses the realm's flow binding keys and
-  points here.
+- Built-in flows cannot be deleted, renamed, or have steps added, removed or moved; their requirements and settings can
+  be changed, but copying them first is safer. Keycloak adds most steps DISABLED, but those whose only choice is
+  REQUIRED (Username Form, for one) already on, which `add_step` checks before adding. A step it adds and then cannot
+  set up is removed again.
+- A flow in use cannot be deleted, including one used as a sub-flow of another (deleting that breaks the realm's flow
+  listing); `delete_flow` names its users. Identity providers' first and post broker login flows are set with
+  `update_idp` of the identity-providers type. `patch_realm` refuses the realm's flow binding keys and points here.
 - OTP and WebAuthn policies are realm settings: set them with `patch_realm`, e.g.
   `patch={"otpPolicyDigits": 8, "otpPolicyPeriod": 30}` or `{"webAuthnPolicyUserVerificationRequirement": "required"}`.
 

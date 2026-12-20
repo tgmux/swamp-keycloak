@@ -67,6 +67,8 @@ const CONFIG_DESCRIPTIONS: Record<string, Obj[]> = {
   ],
   "auth-otp-form": [],
 };
+/** Providers whose only requirement choice is REQUIRED; Keycloak adds them already REQUIRED. */
+const REQUIRED_ONLY = new Set(["auth-username-form", "auth-username-password-form", "direct-grant-validate-username"]);
 const CONFIGURABLE = new Set(["identity-provider-redirector", "conditional-user-role"]);
 
 const displayName = (p: string) => AUTHENTICATORS[p] ?? CLIENT_AUTHENTICATORS[p] ?? FORM_ACTIONS[p] ?? p;
@@ -189,6 +191,7 @@ export class FakeAuth {
   }
 
   #topOf(flowId: string): Flow {
+    if (this.flows.get(flowId)?.topLevel) return this.flows.get(flowId)!;
     const parentExec = this.execs.find((e) => e.subFlow === flowId);
     return parentExec ? this.#topOf(parentExec.parentFlow) : this.flows.get(flowId)!;
   }
@@ -207,7 +210,7 @@ export class FakeAuth {
           ? ["REQUIRED", "ALTERNATIVE", "DISABLED", "CONDITIONAL"]
           : isCond
           ? ["REQUIRED", "DISABLED"]
-          : e.provider === "auth-username-password-form"
+          : REQUIRED_ONLY.has(String(e.provider))
           ? ["REQUIRED"]
           : ["REQUIRED", "ALTERNATIVE", "DISABLED"],
         configurable: !!e.provider && CONFIGURABLE.has(e.provider),
@@ -231,6 +234,7 @@ export class FakeAuth {
         Object.values((c.authenticationFlowBindingOverrides ?? {}) as Obj).includes(f.id)
       )
     ) return true;
+    if (this.execs.some((e) => e.subFlow === f.id)) return true;
     return [...this.server.idps.values()].some((p) =>
       p.firstBrokerLoginFlowAlias === f.alias || p.postBrokerLoginFlowAlias === f.alias
     );
@@ -267,10 +271,32 @@ export class FakeAuth {
     return f;
   }
 
-  /** Whether the client authentication flow still lets a client in with its secret. */
+  /**
+   * Whether the client authentication flow still lets a client in with its
+   * secret (or a public client in at all): Keycloak runs only the first
+   * REQUIRED client authenticator, or else the alternatives.
+   */
   secretWorks(): boolean {
     const f = this.flowByAlias(String(this.server.realm.clientAuthenticationFlow))!;
-    return this.#children(f.id).some((e) => e.provider === "client-secret" && e.requirement !== "DISABLED");
+    const live = this.#children(f.id).filter((e) => e.requirement !== "DISABLED");
+    const req = live.filter((e) => e.requirement === "REQUIRED");
+    return req.length ? req[0].provider === "client-secret" : live.some((e) => e.provider === "client-secret");
+  }
+
+  /** Uses top-level flow `inner` as a sub-flow of `outer`, as realm imports can. */
+  addRef(outer: Flow, inner: Flow, requirement = "REQUIRED"): Exec {
+    const sibs = this.#children(outer.id);
+    const x: Exec = {
+      id: fakeId(),
+      parentFlow: outer.id,
+      provider: null,
+      subFlow: inner.id,
+      requirement,
+      priority: (sibs.at(-1)?.priority ?? 0) + 10,
+      config: null,
+    };
+    this.execs.push(x);
+    return x;
   }
 
   /** The fetch handler: authentication routes here, the rest to the FakeKeycloak. */
@@ -283,8 +309,8 @@ export class FakeAuth {
       b = raw ? JSON.parse(raw) : {};
     } catch { /* form bodies */ }
     if (/\/protocol\/openid-connect\/token$/.test(url.pathname)) {
-      const form = new URLSearchParams(raw);
-      if (form.get("grant_type") === "client_credentials" && !this.secretWorks()) {
+      // Every grant authenticates the client through the client authentication flow, password grants too.
+      if (!this.secretWorks()) {
         return json(
           { error: "unauthorized_client", error_description: "Invalid client or Invalid client credentials" },
           401,
@@ -387,7 +413,7 @@ export class FakeAuth {
             return json({ error: `No authentication provider found for id: ${p}` }, 400);
           }
           const sibs = this.#children(f.id);
-          const x = this.addExec(f, p, "DISABLED");
+          const x = this.addExec(f, p, REQUIRED_ONLY.has(p) ? "REQUIRED" : "DISABLED");
           x.priority = (sibs.at(-1)?.priority ?? 0) + 1;
           return created(`${base}/executions/${x.id}`);
         }
@@ -436,6 +462,9 @@ export class FakeAuth {
         return json(null, 204);
       }
       if (seg[2] === "raise-priority" || seg[2] === "lower-priority") {
+        if (this.#topOf(e.parentFlow).builtIn) {
+          return json({ error: "It is illegal to modify execution in a built in flow" }, 400);
+        }
         const sibs = this.#children(e.parentFlow);
         const i = sibs.indexOf(e);
         const j = seg[2] === "raise-priority" ? i - 1 : i + 1;
